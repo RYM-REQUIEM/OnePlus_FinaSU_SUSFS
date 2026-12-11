@@ -262,7 +262,31 @@ jobs:
           else
             echo "📥 Not found in local or upstream cache. Downloading ${{ matrix.type_label }} from source..."
 
-            aria2c -x16 -s16 -k1M -j5 --file-allocation=none --console-log-level=error --summary-interval=0 --retry-wait=5 --max-tries=10 -o "$FILENAME" "${{ matrix.url }}"
+            dl_ok=0
+            if [ "${{ matrix.type_label }}" = "susfs" ]; then
+              if curl -LfsS --retry 4 --retry-delay 5 --connect-timeout 30 --max-time 180 -o "$FILENAME" "${{ matrix.url }}"; then
+                dl_ok=1
+              else
+                echo "⚠️ GitLab archive curl failed (429/rate-limit); falling back to shallow git clone..."
+                rm -rf /tmp/susfs_clone "$FILENAME"
+                if git clone --depth 1 --branch "$REV" https://gitlab.com/simonpunk/susfs4ksu.git /tmp/susfs_clone; then
+                  tar -czf "$FILENAME" -C /tmp --transform="s|^susfs_clone|susfs4ksu-${REV}|" --exclude='.git' susfs_clone
+                  rm -rf /tmp/susfs_clone
+                  dl_ok=1
+                fi
+              fi
+              if [ "$dl_ok" != "1" ]; then
+                EXISTING_STATUS=$(curl -IsL -o /dev/null -w "%{http_code}" "$BASE_URL/$FILENAME")
+                if [ "$EXISTING_STATUS" -eq 200 ]; then
+                  echo "::warning::GitLab unreachable; keeping existing cached $FILENAME in toolchain-cache"
+                  exit 0
+                fi
+                echo "::error::Failed to fetch SUSFS archive from GitLab and no existing cache found"
+                exit 1
+              fi
+            else
+              aria2c -x16 -s16 -k1M -j5 --file-allocation=none --console-log-level=error --summary-interval=0 --retry-wait=5 --max-tries=10 -o "$FILENAME" "${{ matrix.url }}"
+            fi
 
             FILE_SIZE=$(stat -c%s "$FILENAME")
             MAX_SIZE=2000000000 # ~1.86GB
