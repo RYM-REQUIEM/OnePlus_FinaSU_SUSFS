@@ -232,10 +232,10 @@ on:
         type: boolean
         default: false
       use_nomount:
-        description: 'Включить NoMount (VFS метамодуль; ZIP-модуль скачивается отдельно)'
+        description: 'Включить NoMount (VFS метамодуль; нужен FinaSU для mount_mode=nomount)'
         required: false
         type: boolean
-        default: false
+        default: true
       enable_droidspaces_ntsync:
         description: 'Включить контейнеры Droidspaces и NTSync'
         required: false
