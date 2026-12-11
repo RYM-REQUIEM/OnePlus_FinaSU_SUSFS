@@ -7,57 +7,67 @@ on:
         required: true
         type: string
       build_channel:
-        description: "构建管理器通道：正式 (Release) 对齐官方发行版；最新 (HEAD) 跟随上游最新提交（FinaSU 取 build-manager.yml 最新构建）"
+        description: "Канал менеджера: Release (Стабильный) / HEAD (Последний)"
         required: false
         type: string
-        default: "正式 (Release)"
+        default: "Release (Стабильный)"
+      enable_vpnhide:
+        description: "Сводка сборки: VPNHide встроен в ядро"
+        required: false
+        type: boolean
+        default: false
       enable_bbg:
-        description: "构建总结展示：是否启用 BBG 基带保护"
+        description: "Сводка сборки: Baseband Guard (BBG)"
         required: false
         type: boolean
         default: false
       enable_network_enhancement:
-        description: "构建总结展示：是否启用网络增强"
+        description: "Сводка сборки: сетевые улучшения"
         required: false
         type: boolean
         default: false
       use_nomount:
-        description: "下载 NoMount 挂载元模块（需配合内核侧 CONFIG_NOMOUNT 构建，用户需自行刷入）"
+        description: "Скачать метамодуль NoMount (в паре с CONFIG_NOMOUNT)"
         required: false
         type: boolean
         default: false
       use_rekernel:
-        description: "构建总结展示：是否启用 Re-Kernel 驱动"
+        description: "Сводка сборки: драйвер Re-Kernel"
         required: false
         type: boolean
         default: false
       enable_droidspaces_ntsync:
-        description: "构建总结展示：是否启用 Droidspaces 容器与 NTSync"
+        description: "Сводка сборки: Droidspaces и NTSync"
         required: false
         type: boolean
         default: false
       optimize_level:
-        description: "构建总结展示：编译器优化级别"
+        description: "Сводка сборки: уровень оптимизации"
         required: false
         type: string
         default: "O2"
+      lto_mode:
+        description: "Сводка сборки: режим LTO"
+        required: false
+        type: string
+        default: "device_default"
       mlgo:
-        description: "构建总结展示：是否启用 MLGO"
+        description: "Сводка сборки: MLGO"
         required: false
         type: boolean
         default: true
       mirror_toolchains:
-        description: "构建总结展示：是否同步工具链缓存"
+        description: "Сводка сборки: синхронизация тулчейнов"
         required: false
         type: boolean
         default: true
       custom_version:
-        description: "构建总结展示：自定义内核版本名"
+        description: "Сводка сборки: кастомное имя версии ядра"
         required: false
         type: string
         default: ""
       build_timestamp:
-        description: "构建总结展示：自定义构建时间"
+        description: "Сводка сборки: кастомная дата сборки"
         required: false
         type: string
         default: ""
@@ -169,10 +179,10 @@ jobs:
         run: |
           CHANNEL_RAW="${{ inputs.build_channel }}"
           case "$CHANNEL_RAW" in
-            最新*|latest*|HEAD*) CHANNEL_KIND="latest"; PIN_MODE="head" ;;
-            *)                   CHANNEL_KIND="release"; PIN_MODE="pin" ;;
+            最新*|latest*|Latest*|HEAD*|head*) CHANNEL_KIND="latest"; PIN_MODE="head" ;;
+            *)                                 CHANNEL_KIND="release"; PIN_MODE="pin" ;;
           esac
-          echo "构建通道: $CHANNEL_RAW -> $CHANNEL_KIND (pin_mode=$PIN_MODE)"
+          echo "Канал сборки: $CHANNEL_RAW -> $CHANNEL_KIND (pin_mode=$PIN_MODE)"
 
           case "${{ inputs.ksu_variant }}" in
             "SukiSU-Nova") REPO="shirkneko/SukiSU";     PREF="universal" ;;
@@ -483,55 +493,55 @@ jobs:
         if: steps.add_KSU.outcome == 'failure'
         run: echo "下载CI构建的KSU失败!"
 
-      - name: 构建总结
+      - name: Сводка сборки
         if: always()
         run: |
           VARIANT="${{ inputs.ksu_variant }}"
           MANAGER_VER="${{ steps.add_KSU.outputs.managerVer }}"
-          [ -n "$MANAGER_VER" ] || MANAGER_VER="未获取"
+          [ -n "$MANAGER_VER" ] || MANAGER_VER="не получен"
 
-          # SukiSU-Nova 跳过「选择管理器来源」步骤，CHANNEL_KIND 可能从未写入 env；
-          # 与 add_KSU 的兜底一致，直接按输入判断通道
           CHANNEL_KIND="${CHANNEL_KIND:-}"
           if [ -z "$CHANNEL_KIND" ]; then
             case "${{ inputs.build_channel }}" in
-              最新*|latest*|HEAD*) CHANNEL_KIND="latest" ;;
-              *)                   CHANNEL_KIND="release" ;;
+              最新*|latest*|Latest*|HEAD*|head*) CHANNEL_KIND="latest" ;;
+              *)                                 CHANNEL_KIND="release" ;;
             esac
           fi
 
           case "$CHANNEL_KIND" in
-            latest) CH_LABEL="最新通道（HEAD）" ;;
-            *)      CH_LABEL="正式通道（Release）" ;;
+            latest) CH_LABEL="HEAD (Последний)" ;;
+            *)      CH_LABEL="Release (Стабильный)" ;;
           esac
 
-          flag() { [ "$1" = "true" ] && echo "✅ 启用" || echo "➖ 关闭"; }
+          flag() { [ "$1" = "true" ] && echo "✅ Вкл" || echo "➖ Выкл"; }
 
           VER_ROW="${{ inputs.custom_version }}"
-          [ -n "$VER_ROW" ] || VER_ROW="默认"
+          [ -n "$VER_ROW" ] || VER_ROW="По умолчанию"
           TIME_ROW="${{ inputs.build_timestamp }}"
-          [ -n "$TIME_ROW" ] || TIME_ROW="自动（当前北京时间）"
+          [ -n "$TIME_ROW" ] || TIME_ROW="Авто (текущее время)"
 
           {
-            echo "## 📊 构建总结"
+            echo "## 📊 Сводка сборки"
             echo ""
-            echo "**$VARIANT** · 管理器 \`$MANAGER_VER\` · $CH_LABEL"
+            echo "**$VARIANT** · Менеджер \`$MANAGER_VER\` · $CH_LABEL"
             echo ""
-            echo "### ⚙️ 构建选项"
+            echo "### ⚙️ Параметры сборки"
             echo ""
-            echo "| 功能 | 选择 |"
+            echo "| Функция | Значение |"
             echo "|:---|:---|"
-            echo "| SUSFS | ✅ 启用 |"
-            echo "| Droidspaces 容器 & NTSync | $(flag "${{ inputs.enable_droidspaces_ntsync }}") |"
-            echo "| BBG 基带保护 | $(flag "${{ inputs.enable_bbg }}") |"
-            echo "| 网络增强 | $(flag "${{ inputs.enable_network_enhancement }}") |"
-            echo "| Re-Kernel 驱动 | $(flag "${{ inputs.use_rekernel }}") |"
-            echo "| NoMount 元模块 | $(flag "${{ inputs.use_nomount }}") |"
-            echo "| 优化级别 | \`${{ inputs.optimize_level }}\` |"
+            echo "| SUSFS | ✅ Вкл |"
+            echo "| VPNHide Built-in | $(flag "${{ inputs.enable_vpnhide }}") |"
+            echo "| Droidspaces и NTSync | $(flag "${{ inputs.enable_droidspaces_ntsync }}") |"
+            echo "| Baseband Guard (BBG) | $(flag "${{ inputs.enable_bbg }}") |"
+            echo "| Сетевые улучшения (BBRv3+FQ) | $(flag "${{ inputs.enable_network_enhancement }}") |"
+            echo "| Re-Kernel | $(flag "${{ inputs.use_rekernel }}") |"
+            echo "| NoMount | $(flag "${{ inputs.use_nomount }}") |"
+            echo "| Оптимизация | \`${{ inputs.optimize_level }}\` |"
+            echo "| Режим LTO | \`${{ inputs.lto_mode }}\` |"
             echo "| MLGO | $(flag "${{ inputs.mlgo }}") |"
-            echo "| 工具链同步 | $(flag "${{ inputs.mirror_toolchains }}") |"
-            echo "| 自定义内核版本名 | ${VER_ROW} |"
-            echo "| 自定义构建时间 | ${TIME_ROW} |"
+            echo "| Синхронизация тулчейнов | $(flag "${{ inputs.mirror_toolchains }}") |"
+            echo "| Версия ядра | ${VER_ROW} |"
+            echo "| Дата сборки | ${TIME_ROW} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 上传APK

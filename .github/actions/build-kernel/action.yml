@@ -29,6 +29,21 @@ inputs:
     required: false
     type: boolean
     default: false
+  enable_vpnhide:
+    description: 'Integrate VPNHide in-tree driver (CONFIG_VPNHIDE=y + CONFIG_VPNHIDE_FS_HIDING=y)'
+    required: false
+    type: boolean
+    default: false
+  lto_mode:
+    description: 'Override LTO mode (device_default, thin, full)'
+    required: false
+    type: string
+    default: 'device_default'
+  ksu_brand:
+    description: 'KSU version suffix brand after @ (default: RYM-REQUIEM)'
+    required: false
+    type: string
+    default: 'RYM-REQUIEM'
   ksu_commit:
     description: 'Align the kernel-side KSU version source with the latest officially uploaded manager build: BakaSU checks KernelSU out at this commit, SukiSU-Nova rewrites its builtin Makefile REPO_BRANCH to it (empty = follow the passed branch/HEAD)'
     required: false
@@ -1302,9 +1317,11 @@ runs:
         fi
 
         # SukiSU-Nova 版本名默认带 @分支名 后缀，改写为品牌标识
+        KSU_BRAND="$(printf '%s' "${{ inputs.ksu_brand }}" | tr -cd 'A-Za-z0-9._-')"
+        [ -n "$KSU_BRAND" ] || KSU_BRAND="RYM-REQUIEM"
         if [ -f "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" ]; then
-          bash "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" "$KSU_FOLDER" sukisu
-          echo "✅ SukiSU-Nova 版本标识已注入 @LingLuo"
+          bash "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" "$KSU_FOLDER" sukisu "$KSU_BRAND"
+          echo "✅ SukiSU-Nova version brand injected: @$KSU_BRAND"
         fi
 
         # ── Kernel-tree API compatibility for SukiSU-Nova ──
@@ -1445,9 +1462,11 @@ runs:
         fi
 
         # BakaSU 的 REPO_NAME 决定版本名品牌后缀，改写为品牌标识
+        KSU_BRAND="$(printf '%s' "${{ inputs.ksu_brand }}" | tr -cd 'A-Za-z0-9._-')"
+        [ -n "$KSU_BRAND" ] || KSU_BRAND="RYM-REQUIEM"
         if [ -f "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" ]; then
-          bash "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" "$KSU_FOLDER" bakasu
-          echo "✅ BakaSU 版本标识已注入 @LingLuo"
+          bash "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" "$KSU_FOLDER" bakasu "$KSU_BRAND"
+          echo "✅ BakaSU version brand injected: @$KSU_BRAND"
         fi
         cd KernelSU/kernel
 
@@ -1660,13 +1679,12 @@ runs:
           echo "compat: connected the SUSFS path UID filter to FinaSU"
         fi
 
-        # 内核完整版本号（KSU_VERSION_FULL，形如 v<tag>-<sha>@<branch>）分支段校准：
-        # 工作流以 --detach 检出（master / 管理器对齐提交），rev-parse --abbrev-ref
-        # 返回 "HEAD"，管理器「内核完整版本」显示 v1.0.x-xxxx@HEAD。
-        # 与 SukiSU-Nova/BakaSU 一致替换为品牌名 @LingLuo（ksu_post_setup.sh finasu 模式）
-        bash "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" "$KSU_FOLDER" finasu
-        grep -qF 'KSU_VERSION_FULL := v$(if $(KSU_VERSION_TAG),$(KSU_VERSION_TAG),unknown)-$(KSU_VERSION_SHA)@LingLuo' KernelSU/kernel/Kbuild \
-          || { echo "::error::FinaSU 内核完整版本号分支段替换失败（上游 Kbuild 版本行可能已变化）"; exit 1; }
+        # 内核完整版本号（KSU_VERSION_FULL，形如 v<tag>-<sha>@<branch>）分支段校准
+        KSU_BRAND="$(printf '%s' "${{ inputs.ksu_brand }}" | tr -cd 'A-Za-z0-9._-')"
+        [ -n "$KSU_BRAND" ] || KSU_BRAND="RYM-REQUIEM"
+        bash "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" "$KSU_FOLDER" finasu "$KSU_BRAND"
+        grep -qF "KSU_VERSION_FULL := v\$(if \$(KSU_VERSION_TAG),\$(KSU_VERSION_TAG),unknown)-\$(KSU_VERSION_SHA)@${KSU_BRAND}" KernelSU/kernel/Kbuild \
+          || { echo "::error::FinaSU KSU_VERSION_FULL brand injection failed (expected @${KSU_BRAND})"; exit 1; }
 
         KSU_COMMIT_SHA=$(git -C KernelSU rev-parse HEAD)
         COMMITS=$(git -C KernelSU rev-list --count HEAD)
@@ -1978,6 +1996,31 @@ runs:
         echo "::group::Apply kernel compatibility fixes"
         python3 "$GITHUB_WORKSPACE/scripts/oneplus_compat/apply_kernel_fixes.py" \
           "$COMMON_KERNEL_FOLDER" "${OP_SOC:-}"
+        echo "::endgroup::"
+
+    - name: Add VPNHide (Built-in)
+      if: ${{ inputs.enable_vpnhide == true || inputs.enable_vpnhide == 'true' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Add VPNHide Built-in"
+        VPNHIDE_SRC="$RUNNER_TEMP/vpnhide"
+        VPNHIDE_OUT="$RUNNER_TEMP/vpnhide-out"
+        rm -rf "$VPNHIDE_SRC" "$VPNHIDE_OUT"
+        git clone --depth 1 https://github.com/okhsunrog/vpnhide.git "$VPNHIDE_SRC"
+        VPNHIDE_SHA="$(git -C "$VPNHIDE_SRC" rev-parse --short HEAD)"
+        KMI_TARGET="${ANDROID_VER}-${KERNEL_VER}"
+        echo "Integrating VPNHide ($VPNHIDE_SHA) for KMI: $KMI_TARGET"
+        python3 "$VPNHIDE_SRC/builtin/scripts/integrate.py" apply \
+          --kernel "$COMMON_KERNEL_FOLDER" \
+          --kmi "$KMI_TARGET" \
+          --output "$VPNHIDE_OUT"
+        cat >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig" <<EOF
+        CONFIG_VPNHIDE=y
+        CONFIG_VPNHIDE_FS_HIDING=y
+        EOF
+        echo "VPNHIDE_SHA=$VPNHIDE_SHA" >> "$GITHUB_ENV"
+        echo "✅ VPNHide Built-in integrated ($VPNHIDE_SHA, CONFIG_VPNHIDE=y, CONFIG_VPNHIDE_FS_HIDING=y)"
         echo "::endgroup::"
 
     - name: Add BBG
@@ -2934,15 +2977,30 @@ runs:
         
         scripts/config --file "$OUT/.config" -e LTO_CLANG -d LTO_CLANG_NONE -d LTO_CLANG_THIN -d LTO_CLANG_FULL
         
-        case "${{ env.OP_LTO}}" in
+        EFFECTIVE_LTO="${{ inputs.lto_mode }}"
+        if [ -z "$EFFECTIVE_LTO" ] || [ "$EFFECTIVE_LTO" = "device_default" ]; then
+          EFFECTIVE_LTO="${{ env.OP_LTO }}"
+        fi
+        case "$EFFECTIVE_LTO" in
           "none") scripts/config --file "$OUT/.config" -e LTO_CLANG_NONE ;;
           "thin") scripts/config --file "$OUT/.config" -e LTO_CLANG_THIN ;;
           "full") scripts/config --file "$OUT/.config" -e LTO_CLANG_FULL ;;
           *)
-            echo "::error::Unsupported LTO option: ${{ env.OP_LTO}}"
+            echo "::error::Unsupported LTO option: $EFFECTIVE_LTO"
             exit 1
             ;;
         esac
+        echo "EFFECTIVE_LTO=$EFFECTIVE_LTO" >> "$GITHUB_ENV"
+
+        if [ "${OP_NETWORK_ENHANCEMENT:-true}" != "false" ]; then
+          if [ "${OP_BBR3:-false}" = "true" ]; then
+            scripts/config --file "$OUT/.config" -d DEFAULT_CUBIC -e DEFAULT_BBR3 -e NET_SCH_DEFAULT -e DEFAULT_FQ
+            echo "✅ Default TCP congestion control set to bbr3 with fq qdisc"
+          elif [ "${OP_BBR:-false}" = "true" ]; then
+            scripts/config --file "$OUT/.config" -d DEFAULT_CUBIC -e DEFAULT_BBR -e NET_SCH_DEFAULT -e DEFAULT_FQ
+            echo "✅ Default TCP congestion control set to bbr with fq qdisc"
+          fi
+        fi
 
         # 不要在这里对 BT / RFKILL / TLS / BPF 做任何“对齐”。
         # 这些功能在 6.1 及以后由厂商以预编译 .ko 形式随 system_dlkm 提供，
@@ -3390,18 +3448,26 @@ runs:
           echo "Kernel Uname: ${{ env.KERNEL_UNAME }}"
           echo "Build User: ${{ env.BUILD_USER }}"
           echo "Build Host: ${{ env.BUILD_HOST }}"
-          if [ "${{ inputs.ksu_type }}" = "BakaSU" ]; then
-            echo "BakaSU Version: ${KSUVER:-unknown}"
-            echo "BakaSU commit SHA: ${KSU_SHA:-unknown}"
-          else
-            echo "SukiSU-Nova Version: ${KSUVER:-unknown}"
-            echo "SukiSU-Nova commit SHA: ${KSU_SHA:-unknown}"
-          fi
+          case "${{ inputs.ksu_type }}" in
+            BakaSU)
+              echo "BakaSU Version: ${KSUVER:-unknown}"
+              echo "BakaSU commit SHA: ${KSU_SHA:-unknown}"
+              ;;
+            FinaSU)
+              echo "FinaSU Version: ${KSUVER:-unknown}"
+              echo "FinaSU commit SHA: ${KSU_SHA:-unknown}"
+              ;;
+            *)
+              echo "SukiSU-Nova Version: ${KSUVER:-unknown}"
+              echo "SukiSU-Nova commit SHA: ${KSU_SHA:-unknown}"
+              ;;
+          esac
           if [ "${{ env.OP_SUSFS }}" = true ]; then
             echo "SUSFS Version: ${SUSVER:-unknown}"
             echo "SUSFS commit SHA: $SUSFS_SHA"
           fi
           echo "Optimization: ${{ inputs.optimize_level }}"
+          echo "LTO: ${EFFECTIVE_LTO:-${{ env.OP_LTO }}}"
           echo "Clean Build: ${{ inputs.clean }}"
           echo ""
           echo "=== OnePlus Features ==="
@@ -3410,6 +3476,7 @@ runs:
           echo "BBR: ${{ env.OP_BBR }}"
           echo "BBRv3: ${{ env.OP_BBR3 }}"
           echo "BBG: ${{ env.OP_BBG }}"
+          echo "VPNHide Built-in: ${{ inputs.enable_vpnhide }} (${VPNHIDE_SHA:-disabled})"
           echo "HMBIRD SCX: ${{ env.OP_HMBIRD }}"
           echo "TTL: ${{ env.OP_TTL }}"
           echo "IP_SET & IPv6 NAT: ${{ env.OP_IP_SET }}"
@@ -3418,6 +3485,7 @@ runs:
           echo "Droidspaces: ${{ env.OP_DS }}"
           echo "Faster SDP Charging Support: ${{ env.OP_SDP900MA }}"
           echo "Re-Kernel: ${{ inputs.use_rekernel }}"
+          echo "NoMount: ${{ inputs.use_nomount }}"
           echo ""
           echo "Image SHA256: ${{ steps.collect_stats.outputs.image_sha256 }}"
           echo "AnyKernel3 ZIP SHA256: ${{ steps.create_zip.outputs.zip_sha256 }}"

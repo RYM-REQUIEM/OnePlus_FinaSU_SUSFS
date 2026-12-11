@@ -8,12 +8,12 @@ on:
   workflow_dispatch:
     inputs:
       op_model_a15:
-        description: '选择要构建的设备（A15）'
+        description: 'Устройство для сборки (Android 15 / ColorOS 15)'
         required: false
         type: choice
-        default: '不构建 (A15)'
+        default: 'Не собирать (A15)'
         options:
-          - '不构建 (A15)'
+          - 'Не собирать (A15)'
           - "OnePlus-Ace2-5.10.209 (A15)"
           - "OnePlus-Ace2-5.10.226 (A15)"
           - "OnePlus-Ace2-Pro-5.15.149 (A15)"
@@ -90,12 +90,12 @@ on:
           - "OnePlus-13R-6.1.118 (A15)"
           - "OnePlus-13R-6.1.75 (A15)"
       op_model_a16:
-        description: '选择要构建的设备（A16）'
+        description: 'Устройство для сборки (Android 16 / 17)'
         required: false
         type: choice
-        default: '不构建 (A16)'
+        default: 'Не собирать (A16)'
         options:
-          - '不构建 (A16)'
+          - 'Не собирать (A16)'
           - "OnePlus-Ace2-5.10.236 (A16)"
           - "OnePlus-Ace2-Pro-5.15.180 (A16)"
           - "OnePlus-Ace2V-5.10.236 (A16)"
@@ -180,7 +180,7 @@ on:
           - "OnePlus-15T-6.12.38 (A16)"
           - "OnePlus-15R-6.12.38 (A16)"
       ksu_variant:
-        description: 'KernelSU 变体'
+        description: 'Вариант KernelSU'
         required: true
         type: choice
         options:
@@ -189,72 +189,91 @@ on:
           - FinaSU
         default: FinaSU
       build_channel:
-        description: '构建管理器通道'
+        description: 'Канал менеджера KernelSU'
         required: false
         type: choice
         options:
-          - "正式 (Release)"
-          - "最新 (HEAD)"
-        default: "正式 (Release)"
+          - "Release (Стабильный)"
+          - "HEAD (Последний)"
+        default: "Release (Стабильный)"
       custom_version:
-        description: '自定义内核版本名'
+        description: 'Кастомный суффикс версии ядра (например, -Emperor-RyM-REQUIEM; пусто = формат стока)'
         required: false
         type: string
         default: ''
+      ksu_brand:
+        description: 'Бренд в полной версии KSU (после @)'
+        required: false
+        type: string
+        default: 'RYM-REQUIEM'
       build_timestamp:
-        description: '自定义构建时间（留空=自动获取当前北京时间）（示例 Mon Jul 20 18:34:35 UTC 2026）'
+        description: 'Кастомная дата сборки (пусто = текущее время; пример: Mon Jul 20 18:34:35 UTC 2026)'
         required: false
         type: string
         default: ''
+      enable_vpnhide:
+        description: 'Внедрить VPNHide в ядро (CONFIG_VPNHIDE=y + FS hiding)'
+        required: false
+        type: boolean
+        default: true
       enable_bbg:
-        description: '启用 BBG 基带保护'
+        description: 'Включить Baseband Guard (BBG — защита разделов)'
         required: false
         type: boolean
-        default: false
+        default: true
       enable_network_enhancement:
-        description: '启用网络增强（BBR/BBRv3、qdisc、IPSet + IPv6 NAT、TTL）'
+        description: 'Сетевые улучшения (BBRv3 по умолчанию + FQ, CAKE/PIE, IPSet + IPv6 NAT, TTL)'
         required: false
         type: boolean
-        default: false
+        default: true
       use_rekernel:
-        description: '启用 Re-Kernel 驱动'
+        description: 'Включить драйвер Re-Kernel'
         required: false
         type: boolean
         default: false
       use_nomount:
-        description: '启用 NoMount 挂载元模块（需单独刷入配套模块）'
+        description: 'Включить NoMount (VFS метамодуль; ZIP-модуль скачивается отдельно)'
         required: false
         type: boolean
         default: false
       enable_droidspaces_ntsync:
-        description: '启用 Droidspaces 容器 & NTSync'
+        description: 'Включить контейнеры Droidspaces и NTSync'
         required: false
         type: boolean
         default: false
       optimize_level:
-        description: '编译器优化级别'
+        description: 'Уровень оптимизации компилятора'
         required: true
         type: choice
         options:
           - O2
           - O3
         default: O2
+      lto_mode:
+        description: 'Режим LTO (device_default = из конфига устройства)'
+        required: false
+        type: choice
+        options:
+          - device_default
+          - thin
+          - full
+        default: device_default
       mlgo:
-        description: '启用 ML 编译器优化（regalloc advisor；工具链不支持时自动跳过）'
+        description: 'Включить MLGO-оптимизацию компилятора (regalloc advisor)'
         required: false
         type: boolean
         default: true
       clean_build:
-        description: 'Clean build（不使用 ccache 缓存）'
+        description: 'Чистая сборка (без ccache)'
         type: boolean
         default: false
       debug:
-        description: '启用调试模式：导出调试相关产物并显示部分调试日志'
+        description: 'Режим отладки (выгрузить vmlinux, System.map, логи и модули)'
         required: false
         type: boolean
         default: false
       mirror_toolchains:
-        description: '构建前同步工具链（自动检查并补齐缺失缓存，已有缓存时自动跳过）'
+        description: 'Синхронизировать кэш тулчейнов перед сборкой'
         required: false
         type: boolean
         default: true
@@ -287,18 +306,18 @@ jobs:
           sel_a15='${{ inputs.op_model_a15 }}'
           sel_a16='${{ inputs.op_model_a16 }}'
           selected=""
-          if [ -n "$sel_a15" ] && [ "$sel_a15" != "不构建 (A15)" ]; then
+          if [ -n "$sel_a15" ] && [ "$sel_a15" != "Не собирать (A15)" ] && [ "$sel_a15" != "不构建 (A15)" ]; then
             selected="$sel_a15"
           fi
-          if [ -n "$sel_a16" ] && [ "$sel_a16" != "不构建 (A16)" ]; then
+          if [ -n "$sel_a16" ] && [ "$sel_a16" != "Не собирать (A16)" ] && [ "$sel_a16" != "不构建 (A16)" ]; then
             if [ -n "$selected" ]; then
-              echo "::error::A15 与 A16 只能选择一个设备"
+              echo "::error::Выберите устройство только в одном списке (A15 или A16)"
               exit 1
             fi
             selected="$sel_a16"
           fi
           if [ -z "$selected" ]; then
-            echo "::error::请在 A15 或 A16 中选择一个要构建的设备"
+            echo "::error::Выберите устройство для сборки (в A15 или A16)"
             exit 1
           fi
           model_display="${selected% *}"
@@ -667,7 +686,10 @@ jobs:
           ksu_branch_or_hash: ${{ fromJSON(needs.set-matrix.outputs.matrix)[0].ksu_resolved_hash }}
           use_rekernel: ${{ inputs.use_rekernel }}
           use_nomount: ${{ inputs.use_nomount || false }}
-          # BakaSU/FinaSU：内核侧检出到官方最新上传 Manager 构建的同一提交（空=跟随 ksu_branch_or_hash）
+          enable_vpnhide: ${{ inputs.enable_vpnhide || false }}
+          lto_mode: ${{ inputs.lto_mode || 'device_default' }}
+          ksu_brand: ${{ inputs.ksu_brand || 'RYM-REQUIEM' }}
+          # BakaSU/FinaSU: align kernel checkout with latest official Manager build commit
           ksu_commit: ${{ needs.get-manager.outputs.ksuCommit }}
           # FinaSU：管理器签名证书（内核第二信任槽对齐用，空=构建时回退 Release APK 提取）
           ksu_cert_size: ${{ needs.get-manager.outputs.managerCertSize }}
@@ -724,10 +746,12 @@ jobs:
       build_channel: ${{ inputs.build_channel }}
       use_nomount: ${{ inputs.use_nomount || false }}
       use_rekernel: ${{ inputs.use_rekernel || false }}
+      enable_vpnhide: ${{ inputs.enable_vpnhide || false }}
       enable_droidspaces_ntsync: ${{ inputs.enable_droidspaces_ntsync || false }}
       enable_bbg: ${{ inputs.enable_bbg || false }}
       enable_network_enhancement: ${{ inputs.enable_network_enhancement || false }}
       optimize_level: ${{ inputs.optimize_level }}
+      lto_mode: ${{ inputs.lto_mode || 'device_default' }}
       mlgo: ${{ inputs.mlgo || false }}
       mirror_toolchains: ${{ inputs.mirror_toolchains || false }}
       custom_version: ${{ inputs.custom_version }}

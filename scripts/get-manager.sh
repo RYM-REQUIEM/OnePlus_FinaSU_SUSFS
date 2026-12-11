@@ -15,8 +15,8 @@ CHANNEL_KIND="${CHANNEL_KIND:-}"
 PIN_MODE="${PIN_MODE:-}"
 if [ -z "$CHANNEL_KIND" ]; then
   case "${BUILD_CHANNEL}" in
-    最新*|latest*|HEAD*) CHANNEL_KIND="latest"; PIN_MODE="head" ;;
-    *)                   CHANNEL_KIND="release"; PIN_MODE="pin" ;;
+    最新*|latest*|Latest*|HEAD*|head*) CHANNEL_KIND="latest"; PIN_MODE="head" ;;
+    *)                                 CHANNEL_KIND="release"; PIN_MODE="pin" ;;
   esac
 fi
 

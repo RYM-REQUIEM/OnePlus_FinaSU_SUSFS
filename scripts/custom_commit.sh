@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # ---------------------------------------------------------------------------
-# config/config 自定义提交读取器
+# Чтение пользовательских коммитов из config/config
 #
-# 用法:
-#   custom_commit.sh enabled      # custom=true 时退出码 0，否则 1
-#   custom_commit.sh get <key>    # 打印 <key> 锁定的 commit hash（未锁定则输出为空）
+# Использование:
+#   custom_commit.sh enabled      # код возврата 0, если custom=true, иначе 1
+#   custom_commit.sh get <key>    # вывести закреплённый commit hash для <key>
 #
-# <key> 为 SUSFS 分支名（如 gki-android15-6.6）
-# 配置文件说明见仓库根目录 config/config
+# <key> — имя ветки SUSFS (например, gki-android14-6.1)
+# Документация: config/config в корне репозитория
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
@@ -15,7 +15,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 CONFIG_FILE="${CUSTOM_COMMIT_CONFIG:-$REPO_ROOT/config/config}"
 
-# 读取配置项：精确匹配键名，忽略注释与空白（兼容 Windows 编辑产生的 CRLF）
 read_value() {
   local key="$1"
   [ -f "$CONFIG_FILE" ] || return 0
@@ -47,7 +46,7 @@ case "${1:-}" in
     [ -n "$value" ] || exit 0
     value="${value,,}"
     if [[ ! "$value" =~ ^[0-9a-f]{40}$ ]]; then
-      echo "::error::config/config: '$key' 的值不是合法的 40 位 commit hash: $value" >&2
+      echo "::error::config/config: значение для '$key' не является 40-символьным commit hash: $value" >&2
       exit 1
     fi
     printf '%s\n' "$value"
