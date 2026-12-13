@@ -2698,12 +2698,25 @@ runs:
             -*) : ;;
             *) CLEAN_VERSION="-${CLEAN_VERSION}" ;;
           esac
-          # Non-fatal warning: final uname release would exceed the 64-char kernel limit
-          TOTAL_LEN=$(( ${#TKERNEL_VER} + ${#CLEAN_VERSION} ))
-          if [ "$TOTAL_LEN" -gt 64 ]; then
-            echo "::warning::Final kernel version '${TKERNEL_VER}${CLEAN_VERSION}' is ${TOTAL_LEN} chars (>64) and may be truncated by the kernel."
+          # Preserve GKI KMI prefix (-android<NN>-<KMI>) so libkver/VINTF, FinaSU KMI detection,
+          # and AnyKernel3 boot-version checks work even when custom_version is just a suffix
+          # like "-Emperor-RyM-REQUIEM".
+          if [[ "$CLEAN_VERSION" =~ ^-android[0-9]+ ]]; then
+            CUSTOM_LOCALVERSION="${CLEAN_VERSION}"
+          else
+            if [ -n "${KERNEL_KMI_GENERATION:-}" ]; then
+              KMI_PREFIX="-${ANDROID_VER}-${KERNEL_KMI_GENERATION}"
+            else
+              KMI_PREFIX="-${ANDROID_VER}"
+              echo "::warning::KMI generation unavailable; falling back to '-${ANDROID_VER}'"
+            fi
+            CUSTOM_LOCALVERSION="${KMI_PREFIX}${CLEAN_VERSION}"
           fi
-          CUSTOM_LOCALVERSION="${CLEAN_VERSION}"
+          # Non-fatal warning: final uname release would exceed the 64-char kernel limit
+          TOTAL_LEN=$(( ${#TKERNEL_VER} + ${#CUSTOM_LOCALVERSION} ))
+          if [ "$TOTAL_LEN" -gt 64 ]; then
+            echo "::warning::Final kernel version '${TKERNEL_VER}${CUSTOM_LOCALVERSION}' is ${TOTAL_LEN} chars (>64) and may be truncated by the kernel."
+          fi
           echo "Custom version name: $CUSTOM_LOCALVERSION"
         else
           # Stock-format complete release:
@@ -3331,17 +3344,84 @@ runs:
 
         cd "$AK3_FOLDER"
 
-        # Read the device kernel version from a dumped boot image. Some flashing
-        # apps cannot read block devices directly, and the boot image may keep
-        # the kernel wrapped or compressed, so try the unpacked kernel and then
-        # the running kernel before giving up.
+        # Patch AnyKernel3 boot version check:
+        # 1) Support reading device boot version via dd + magiskboot unpack + /proc/version.
+        # 2) Fall back to base X.Y.Z when a custom kernel banner omits "-android<NN>".
+        # 3) Fix do.check_boot_version=0 bypass to return 0 instead of 1.
         python3 - <<'PY'
         from pathlib import Path
 
         script = Path("tools/ak3-core.sh")
         text = script.read_text(encoding="utf-8")
-        old = '  dev_ver=$(extract_kernel_version "$BLOCK")\n'
-        new = (
+
+        old_extract = (
+            'extract_kernel_version() {\n'
+            '  local target="$1"\n'
+            '  local ver_str tmpfile\n'
+            '\n'
+            '  # Attempt 1: raw (direct strings) - single grep extracts X.X.X-androidYY directly\n'
+            '  ver_str=$(strings "$target" 2>/dev/null | grep -oE \'Linux version [0-9]+\\.[0-9]+\\.[0-9]+-android[0-9]+\' -m1 | cut -d\' \' -f3)\n'
+            '\n'
+            '  # Attempt 2: compressed kernel → magiskboot decompress then strings\n'
+            '  if [ -z "$ver_str" ]; then\n'
+            '    tmpfile="${target}_ak3decomp"\n'
+            '    magiskboot decompress "$target" "$tmpfile" 2>/dev/null\n'
+            '    if [ -f "$tmpfile" ]; then\n'
+            '      ver_str=$(strings "$tmpfile" 2>/dev/null | grep -oE \'Linux version [0-9]+\\.[0-9]+\\.[0-9]+-android[0-9]+\' -m1 | cut -d\' \' -f3)\n'
+            '      rm -f "$tmpfile"\n'
+            '    fi\n'
+            '  fi\n'
+            '\n'
+            '  echo "$ver_str"\n'
+            '}\n'
+        )
+        new_extract = (
+            'extract_kernel_version() {\n'
+            '  local target="$1"\n'
+            '  local ver_str tmpfile\n'
+            '\n'
+            '  # Attempt 1: raw (direct strings) - prefer X.X.X-androidYY, fall back to base X.X.X\n'
+            '  ver_str=$(strings "$target" 2>/dev/null | grep -oE \'Linux version [0-9]+\\.[0-9]+\\.[0-9]+-android[0-9]+\' -m1 | cut -d\' \' -f3)\n'
+            '  if [ -z "$ver_str" ]; then\n'
+            '    ver_str=$(strings "$target" 2>/dev/null | grep -oE \'Linux version [0-9]+\\.[0-9]+\\.[0-9]+\' -m1 | cut -d\' \' -f3)\n'
+            '  fi\n'
+            '\n'
+            '  # Attempt 2: compressed kernel -> magiskboot decompress then strings\n'
+            '  if [ -z "$ver_str" ]; then\n'
+            '    tmpfile="${target}_ak3decomp"\n'
+            '    magiskboot decompress "$target" "$tmpfile" 2>/dev/null\n'
+            '    if [ -f "$tmpfile" ]; then\n'
+            '      ver_str=$(strings "$tmpfile" 2>/dev/null | grep -oE \'Linux version [0-9]+\\.[0-9]+\\.[0-9]+-android[0-9]+\' -m1 | cut -d\' \' -f3)\n'
+            '      if [ -z "$ver_str" ]; then\n'
+            '        ver_str=$(strings "$tmpfile" 2>/dev/null | grep -oE \'Linux version [0-9]+\\.[0-9]+\\.[0-9]+\' -m1 | cut -d\' \' -f3)\n'
+            '      fi\n'
+            '      rm -f "$tmpfile"\n'
+            '    fi\n'
+            '  fi\n'
+            '\n'
+            '  echo "$ver_str"\n'
+            '}\n'
+        )
+        if new_extract not in text:
+            if old_extract in text:
+                text = text.replace(old_extract, new_extract, 1)
+                print("Patched extract_kernel_version with base X.Y.Z fallback")
+            else:
+                raise SystemExit("AK3 extract_kernel_version pattern not found")
+
+        old_bypass = (
+            '    ui_print "  -> [BYPASS] Forced flash. Proceed with caution!"\n'
+            '    return 1\n'
+        )
+        new_bypass = (
+            '    ui_print "  -> [BYPASS] Forced flash. Proceed with caution!"\n'
+            '    return 0\n'
+        )
+        if old_bypass in text:
+            text = text.replace(old_bypass, new_bypass, 1)
+
+        old_dev = '  dev_ver=$(extract_kernel_version "$BLOCK")\n'
+        new_dev = (
             '  local boot_dump="$AKHOME/.ak3_boot_check.img"\n'
             '  local boot_dir="$AKHOME/.ak3_boot_check"\n'
             '  rm -rf "$boot_dir"\n'
@@ -3360,16 +3440,63 @@ runs:
             '  if [ -z "$dev_ver" ]; then\n'
             '    dev_ver=$(grep -oE "Linux version [0-9]+\\.[0-9]+\\.[0-9]+-android[0-9]+" /proc/version 2>/dev/null | head -n1 | cut -d" " -f3)\n'
             '  fi\n'
+            '  if [ -z "$dev_ver" ]; then\n'
+            '    dev_ver=$(grep -oE "Linux version [0-9]+\\.[0-9]+\\.[0-9]+" /proc/version 2>/dev/null | head -n1 | cut -d" " -f3)\n'
+            '  fi\n'
             '  rm -rf "$boot_dir"\n'
             '  rm -f "$boot_dump"\n'
         )
-        if new in text:
-            print("AK3 boot version check already patched")
-        elif old in text:
-            script.write_text(text.replace(old, new, 1), encoding="utf-8")
-            print("Patched AK3 boot version check to read a dumped boot image")
-        else:
-            raise SystemExit("AK3 boot version check pattern not found")
+        if new_dev not in text:
+            if old_dev in text:
+                text = text.replace(old_dev, new_dev, 1)
+                print("Patched AK3 boot version check to read a dumped boot image")
+            else:
+                raise SystemExit("AK3 boot version check pattern not found")
+
+        old_cmp = (
+            '  # Split X.X.X and androidYY\n'
+            '  new_kver=$(echo "$new_ver" | cut -d- -f1)\n'
+            '  new_abranch=$(echo "$new_ver" | cut -d- -f2)\n'
+            '  dev_kver=$(echo "$dev_ver" | cut -d- -f1)\n'
+            '  dev_abranch=$(echo "$dev_ver" | cut -d- -f2)\n'
+            '\n'
+            '  ui_print "  -> Image  : $new_ver"\n'
+            '  ui_print "  -> Device : $dev_ver"\n'
+            '\n'
+            '  # Check 1: android branch must be exactly equal\n'
+            '  if [ "$new_abranch" != "$dev_abranch" ]; then\n'
+            '    abort "  -> MISMATCH Android branch: Image=$new_abranch | Device=$dev_abranch. Abort."\n'
+            '  fi\n'
+        )
+        new_cmp = (
+            '  # Split X.X.X and optional androidYY\n'
+            '  new_kver=$(echo "$new_ver" | cut -d- -f1)\n'
+            '  case "$new_ver" in\n'
+            '    *-android*) new_abranch=$(echo "$new_ver" | cut -d- -f2) ;;\n'
+            '    *) new_abranch="" ;;\n'
+            '  esac\n'
+            '  dev_kver=$(echo "$dev_ver" | cut -d- -f1)\n'
+            '  case "$dev_ver" in\n'
+            '    *-android*) dev_abranch=$(echo "$dev_ver" | cut -d- -f2) ;;\n'
+            '    *) dev_abranch="" ;;\n'
+            '  esac\n'
+            '\n'
+            '  ui_print "  -> Image  : $new_ver"\n'
+            '  ui_print "  -> Device : $dev_ver"\n'
+            '\n'
+            '  # Check 1: android branch must match when both images carry an androidYY tag\n'
+            '  if [ -n "$new_abranch" ] && [ -n "$dev_abranch" ] && [ "$new_abranch" != "$dev_abranch" ]; then\n'
+            '    abort "  -> MISMATCH Android branch: Image=$new_abranch | Device=$dev_abranch. Abort."\n'
+            '  fi\n'
+        )
+        if new_cmp not in text:
+            if old_cmp in text:
+                text = text.replace(old_cmp, new_cmp, 1)
+                print("Patched AK3 Android branch check for custom version fallback")
+            else:
+                raise SystemExit("AK3 branch comparison pattern not found")
+
+        script.write_text(text, encoding="utf-8")
         PY
 
         sed -i 's/do.check_boot_version=.*/do.check_boot_version=1/' anykernel.sh

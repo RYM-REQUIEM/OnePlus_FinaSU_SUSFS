@@ -197,7 +197,7 @@ on:
           - "HEAD (Последний)"
         default: "Release (Стабильный)"
       custom_version:
-        description: 'Кастомный суффикс версии ядра (например, -Emperor-RyM-REQUIEM; пусто = формат стока)'
+        description: 'Кастомный суффикс версии ядра (например, -Emperor-RyM-REQUIEM — тег -androidXX-KMI подставится сам; пусто = формат стока)'
         required: false
         type: string
         default: ''
