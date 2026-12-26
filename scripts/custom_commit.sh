@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 # ---------------------------------------------------------------------------
-# Чтение пользовательских коммитов из config/config
+# Чтение пользовательских коммитов из configs/config
 #
 # Использование:
 #   custom_commit.sh enabled      # код возврата 0, если custom=true, иначе 1
 #   custom_commit.sh get <key>    # вывести закреплённый commit hash для <key>
 #
 # <key> — имя ветки SUSFS (например, gki-android14-6.1)
-# Документация: config/config в корне репозитория
+# Документация: configs/config в корне репозитория
 # ---------------------------------------------------------------------------
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-CONFIG_FILE="${CUSTOM_COMMIT_CONFIG:-$REPO_ROOT/config/config}"
+CONFIG_FILE="${CUSTOM_COMMIT_CONFIG:-$REPO_ROOT/configs/config}"
 
 read_value() {
   local key="$1"
@@ -46,7 +46,7 @@ case "${1:-}" in
     [ -n "$value" ] || exit 0
     value="${value,,}"
     if [[ ! "$value" =~ ^[0-9a-f]{40}$ ]]; then
-      echo "::error::config/config: значение для '$key' не является 40-символьным commit hash: $value" >&2
+      echo "::error::configs/config: значение для '$key' не является 40-символьным commit hash: $value" >&2
       exit 1
     fi
     printf '%s\n' "$value"
