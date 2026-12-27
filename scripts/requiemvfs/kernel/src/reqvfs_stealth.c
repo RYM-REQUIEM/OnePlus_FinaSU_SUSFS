@@ -102,6 +102,8 @@ static inline unsigned long rv_pt_arg(const struct pt_regs *regs, int idx)
 {
 #if defined(CONFIG_ARM64)
 	return (idx >= 0 && idx < 8) ? (unsigned long)regs->regs[idx] : 0;
+#elif defined(CONFIG_ARM)
+	return (idx >= 0 && idx < 4) ? (unsigned long)regs->uregs[idx] : 0;
 #elif defined(CONFIG_X86_64)
 	switch (idx) {
 	case 0: return regs->di;
@@ -275,6 +277,31 @@ static int rv_hide_part_zero_ret(struct kretprobe_instance *ri, struct pt_regs *
 	return 0;
 }
 
+static int rv_hide_part_stat_zero_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	static const char zstat[] =
+		"       0        0        0        0        0        0        0        0        0        0        0        0        0        0        0        0        0\n";
+	struct rv_sys_rp_data *d = (struct rv_sys_rp_data *)ri->data;
+
+	if (d->hide && d->buf) {
+		memcpy(d->buf, zstat, sizeof(zstat));
+		regs_set_return_value(regs, sizeof(zstat) - 1);
+	}
+	return 0;
+}
+
+static int rv_hide_part_inflight_zero_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+{
+	static const char zinf[] = "       0        0\n";
+	struct rv_sys_rp_data *d = (struct rv_sys_rp_data *)ri->data;
+
+	if (d->hide && d->buf) {
+		memcpy(d->buf, zinf, sizeof(zinf));
+		regs_set_return_value(regs, sizeof(zinf) - 1);
+	}
+	return 0;
+}
+
 static int rv_hide_loop_status_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
 	struct rv_sys_rp_data *d = (struct rv_sys_rp_data *)ri->data;
@@ -334,19 +361,25 @@ static struct rv_hide_probe rv_loop_probes[] = {
 	{ "show_vfsstat",                   rv_hide_mnt_entry,         rv_hide_seq_ret,         sizeof(struct rv_seq_rp_data), -1 },
 	{ "show_partition",                 rv_hide_disk_entry,        rv_hide_seq_ret,         sizeof(struct rv_seq_rp_data), -1 },
 	{ "diskstats_show",                 rv_hide_disk_entry,        rv_hide_seq_ret,         sizeof(struct rv_seq_rp_data), -1 },
-	{ "part_size_show",                 rv_hide_sys_dev_entry,     rv_hide_part_zero_ret,   sizeof(struct rv_sys_rp_data), -1 },
-	{ "part_ro_show",                   rv_hide_sys_dev_entry,     rv_hide_part_zero_ret,   sizeof(struct rv_sys_rp_data), -1 },
-	{ "disk_ro_show",                   rv_hide_sys_dev_entry,     rv_hide_part_zero_ret,   sizeof(struct rv_sys_rp_data), -1 },
-	{ "loop_attr_backing_file_show",    rv_hide_sys_dev_entry,     rv_hide_sys_enoent_ret,  sizeof(struct rv_sys_rp_data), -1 },
-	{ "loop_attr_offset_show",          rv_hide_sys_dev_entry,     rv_hide_sys_enxio_ret,   sizeof(struct rv_sys_rp_data), -1 },
-	{ "loop_attr_sizelimit_show",       rv_hide_sys_dev_entry,     rv_hide_sys_enxio_ret,   sizeof(struct rv_sys_rp_data), -1 },
-	{ "loop_attr_autoclear_show",       rv_hide_sys_dev_entry,     rv_hide_sys_enxio_ret,   sizeof(struct rv_sys_rp_data), -1 },
-	{ "loop_get_status",                rv_hide_loop_status_entry, rv_hide_loop_status_ret, sizeof(struct rv_sys_rp_data), -1 },
+	{ "part_size_show",                 rv_hide_sys_dev_entry,     rv_hide_part_zero_ret,          sizeof(struct rv_sys_rp_data), -1 },
+	{ "part_ro_show",                   rv_hide_sys_dev_entry,     rv_hide_part_zero_ret,          sizeof(struct rv_sys_rp_data), -1 },
+	{ "disk_ro_show",                   rv_hide_sys_dev_entry,     rv_hide_part_zero_ret,          sizeof(struct rv_sys_rp_data), -1 },
+	{ "part_stat_show",                 rv_hide_sys_dev_entry,     rv_hide_part_stat_zero_ret,     sizeof(struct rv_sys_rp_data), -1 },
+	{ "part_inflight_show",             rv_hide_sys_dev_entry,     rv_hide_part_inflight_zero_ret, sizeof(struct rv_sys_rp_data), -1 },
+	{ "loop_attr_backing_file_show",    rv_hide_sys_dev_entry,     rv_hide_sys_enoent_ret,         sizeof(struct rv_sys_rp_data), -1 },
+	{ "loop_attr_offset_show",          rv_hide_sys_dev_entry,     rv_hide_sys_enxio_ret,          sizeof(struct rv_sys_rp_data), -1 },
+	{ "loop_attr_sizelimit_show",       rv_hide_sys_dev_entry,     rv_hide_sys_enxio_ret,          sizeof(struct rv_sys_rp_data), -1 },
+	{ "loop_attr_autoclear_show",       rv_hide_sys_dev_entry,     rv_hide_sys_enxio_ret,          sizeof(struct rv_sys_rp_data), -1 },
+	{ "loop_attr_dio_show",             rv_hide_sys_dev_entry,     rv_hide_sys_enxio_ret,          sizeof(struct rv_sys_rp_data), -1 },
+	{ "loop_attr_partscan_show",        rv_hide_sys_dev_entry,     rv_hide_sys_enxio_ret,          sizeof(struct rv_sys_rp_data), -1 },
+	{ "loop_get_status",                rv_hide_loop_status_entry, rv_hide_loop_status_ret,        sizeof(struct rv_sys_rp_data), -1 },
 	/* Fallbacks if primary symbols are inlined */
-	{ "loop_attr_do_show_backing_file", rv_hide_loop_do_entry,     rv_hide_sys_enoent_ret,  sizeof(struct rv_sys_rp_data), 8 },
-	{ "loop_attr_do_show_offset",       rv_hide_loop_do_entry,     rv_hide_sys_enxio_ret,   sizeof(struct rv_sys_rp_data), 9 },
-	{ "loop_attr_do_show_sizelimit",    rv_hide_loop_do_entry,     rv_hide_sys_enxio_ret,   sizeof(struct rv_sys_rp_data), 10 },
-	{ "loop_attr_do_show_autoclear",    rv_hide_loop_do_entry,     rv_hide_sys_enxio_ret,   sizeof(struct rv_sys_rp_data), 11 },
+	{ "loop_attr_do_show_backing_file", rv_hide_loop_do_entry,     rv_hide_sys_enoent_ret,         sizeof(struct rv_sys_rp_data), 10 },
+	{ "loop_attr_do_show_offset",       rv_hide_loop_do_entry,     rv_hide_sys_enxio_ret,          sizeof(struct rv_sys_rp_data), 11 },
+	{ "loop_attr_do_show_sizelimit",    rv_hide_loop_do_entry,     rv_hide_sys_enxio_ret,          sizeof(struct rv_sys_rp_data), 12 },
+	{ "loop_attr_do_show_autoclear",    rv_hide_loop_do_entry,     rv_hide_sys_enxio_ret,          sizeof(struct rv_sys_rp_data), 13 },
+	{ "loop_attr_do_show_dio",          rv_hide_loop_do_entry,     rv_hide_sys_enxio_ret,          sizeof(struct rv_sys_rp_data), 14 },
+	{ "loop_attr_do_show_partscan",     rv_hide_loop_do_entry,     rv_hide_sys_enxio_ret,          sizeof(struct rv_sys_rp_data), 15 },
 };
 
 static bool rv_loop_probes_armed;

@@ -16,6 +16,8 @@ atomic64_t rv_epoch = ATOMIC64_INIT(1);
 atomic64_t rv_hits_lookup = ATOMIC64_INIT(0);
 atomic64_t rv_hits_open = ATOMIC64_INIT(0);
 bool rv_shutting_down;
+char *rv_copyup_dir;
+const struct cred *rv_copyup_cred;
 
 DEFINE_PER_CPU(atomic_t, rv_inflight_pcpu);
 
@@ -141,6 +143,13 @@ int rv_resolve_symbols(void)
 	if (!rv_sym.generic_ro_mmap)
 		rv_sym.generic_ro_mmap = rv_sym.generic_rw_mmap;
 	rv_sym.vfs_getxattr = (void *)rv_resolve_one("__vfs_getxattr");
+	rv_sym.vfs_setxattr = (void *)rv_resolve_opt("vfs_setxattr");
+	rv_sym.vfs_removexattr = (void *)rv_resolve_opt("vfs_removexattr");
+	rv_sym.shrink_dcache_parent = (void *)rv_resolve_opt("shrink_dcache_parent");
+	rv_sym.filp_open = (void *)rv_resolve_opt("filp_open");
+	rv_sym.filp_close = (void *)rv_resolve_opt("filp_close");
+	rv_sym.kernel_read = (void *)rv_resolve_opt("kernel_read");
+	rv_sym.kernel_write = (void *)rv_resolve_opt("kernel_write");
 	rv_sym.panic_notifier_list = (void *)rv_resolve_opt("panic_notifier_list");
 	rv_sym.atomic_notifier_reg = (void *)rv_resolve_opt("atomic_notifier_chain_register");
 	rv_sym.atomic_notifier_unreg = (void *)rv_resolve_opt("atomic_notifier_chain_unregister");
@@ -218,6 +227,55 @@ noinline __nocfi ssize_t rv_vfs_getxattr(struct dentry *dentry, struct inode *in
 #endif
 }
 
+noinline __nocfi int rv_vfs_setxattr(RV_IDMAP_ARG struct dentry *dentry, const char *name,
+				     const void *value, size_t size, int flags)
+{
+	if (!rv_sym.vfs_setxattr)
+		return -EOPNOTSUPP;
+	return rv_sym.vfs_setxattr(RV_IDMAP_CALL dentry, name, value, size, flags);
+}
+
+noinline __nocfi int rv_vfs_removexattr(RV_IDMAP_ARG struct dentry *dentry, const char *name)
+{
+	if (!rv_sym.vfs_removexattr)
+		return -EOPNOTSUPP;
+	return rv_sym.vfs_removexattr(RV_IDMAP_CALL dentry, name);
+}
+
+noinline __nocfi void rv_shrink_dcache_parent(struct dentry *parent)
+{
+	if (parent && rv_sym.shrink_dcache_parent)
+		rv_sym.shrink_dcache_parent(parent);
+}
+
+noinline __nocfi struct file *rv_filp_open(const char *filename, int flags, umode_t mode)
+{
+	if (!rv_sym.filp_open)
+		return ERR_PTR(-EOPNOTSUPP);
+	return rv_sym.filp_open(filename, flags, mode);
+}
+
+noinline __nocfi int rv_filp_close(struct file *filp, fl_owner_t id)
+{
+	if (!rv_sym.filp_close)
+		return -EOPNOTSUPP;
+	return rv_sym.filp_close(filp, id);
+}
+
+noinline __nocfi ssize_t rv_kernel_read(struct file *file, void *buf, size_t count, loff_t *pos)
+{
+	if (!rv_sym.kernel_read)
+		return -EOPNOTSUPP;
+	return rv_sym.kernel_read(file, buf, count, pos);
+}
+
+noinline __nocfi ssize_t rv_kernel_write(struct file *file, const void *buf, size_t count, loff_t *pos)
+{
+	if (!rv_sym.kernel_write)
+		return -EOPNOTSUPP;
+	return rv_sym.kernel_write(file, buf, count, pos);
+}
+
 noinline __nocfi int rv_generic_mmap(struct file *file, struct vm_area_struct *vma, bool writable)
 {
 	if (writable && rv_sym.generic_rw_mmap)
@@ -264,6 +322,42 @@ ssize_t rv_vfs_getxattr(struct dentry *dentry, struct inode *inode,
 #else
 	return __vfs_getxattr(dentry, inode, name, value, size);
 #endif
+}
+
+int rv_vfs_setxattr(RV_IDMAP_ARG struct dentry *dentry, const char *name,
+		    const void *value, size_t size, int flags)
+{
+	return vfs_setxattr(RV_IDMAP_CALL dentry, name, value, size, flags);
+}
+
+int rv_vfs_removexattr(RV_IDMAP_ARG struct dentry *dentry, const char *name)
+{
+	return vfs_removexattr(RV_IDMAP_CALL dentry, name);
+}
+
+void rv_shrink_dcache_parent(struct dentry *parent)
+{
+	shrink_dcache_parent(parent);
+}
+
+struct file *rv_filp_open(const char *filename, int flags, umode_t mode)
+{
+	return filp_open(filename, flags, mode);
+}
+
+int rv_filp_close(struct file *filp, fl_owner_t id)
+{
+	return filp_close(filp, id);
+}
+
+ssize_t rv_kernel_read(struct file *file, void *buf, size_t count, loff_t *pos)
+{
+	return kernel_read(file, buf, count, pos);
+}
+
+ssize_t rv_kernel_write(struct file *file, const void *buf, size_t count, loff_t *pos)
+{
+	return kernel_write(file, buf, count, pos);
 }
 
 int rv_generic_mmap(struct file *file, struct vm_area_struct *vma, bool writable)
@@ -363,6 +457,38 @@ ssize_t rv_vfs_getxattr(struct dentry *dentry, struct inode *inode,
 #else
 	return __vfs_getxattr(dentry, inode, name, value, size);
 #endif
+}
+
+int rv_vfs_setxattr(RV_IDMAP_ARG struct dentry *dentry, const char *name,
+		    const void *value, size_t size, int flags)
+{
+	return vfs_setxattr(RV_IDMAP_CALL dentry, name, value, size, flags);
+}
+
+int rv_vfs_removexattr(RV_IDMAP_ARG struct dentry *dentry, const char *name)
+{
+	return vfs_removexattr(RV_IDMAP_CALL dentry, name);
+}
+
+void rv_shrink_dcache_parent(struct dentry *parent)
+{
+	shrink_dcache_parent(parent);
+}
+struct file *rv_filp_open(const char *filename, int flags, umode_t mode)
+{
+	return filp_open(filename, flags, mode);
+}
+int rv_filp_close(struct file *filp, fl_owner_t id)
+{
+	return filp_close(filp, id);
+}
+ssize_t rv_kernel_read(struct file *file, void *buf, size_t count, loff_t *pos)
+{
+	return kernel_read(file, buf, count, pos);
+}
+ssize_t rv_kernel_write(struct file *file, const void *buf, size_t count, loff_t *pos)
+{
+	return kernel_write(file, buf, count, pos);
 }
 int rv_generic_mmap(struct file *file, struct vm_area_struct *vma, bool writable)
 {
@@ -477,6 +603,63 @@ static int rv_tx_ensure_staged_se(struct rv_tx_state *tx)
 	return 0;
 }
 
+/* --- Copy-up root dir & credentials --- */
+bool rv_copyup_ready_locked(void)
+{
+#if defined(MODULE) && defined(CONFIG_KPROBES)
+	return rv_sym.filp_open && rv_sym.filp_close &&
+	       rv_sym.kernel_read && rv_sym.kernel_write;
+#else
+	return true;
+#endif
+}
+
+int rv_set_copyup_dir_locked(const char *dir, size_t len)
+{
+	struct path p;
+	char *copy;
+	int err;
+
+	if (!len) {
+		kfree(rv_copyup_dir);
+		rv_copyup_dir = NULL;
+		if (rv_copyup_cred) {
+			put_cred(rv_copyup_cred);
+			rv_copyup_cred = NULL;
+		}
+		return 0;
+	}
+	if (!rv_copyup_ready_locked())
+		return -EOPNOTSUPP;
+	if (len >= PATH_MAX || dir[0] != '/')
+		return -EINVAL;
+
+	copy = kmemdup_nul(dir, len, GFP_KERNEL);
+	if (!copy)
+		return -ENOMEM;
+	while (len > 1 && copy[len - 1] == '/')
+		copy[--len] = '\0';
+
+	err = rv_kern_path(copy, LOOKUP_FOLLOW, &p);
+	if (err) {
+		kfree(copy);
+		return err;
+	}
+	if (!d_backing_inode(p.dentry) || !S_ISDIR(d_backing_inode(p.dentry)->i_mode)) {
+		rv_path_put(&p);
+		kfree(copy);
+		return -ENOTDIR;
+	}
+	rv_path_put(&p);
+
+	kfree(rv_copyup_dir);
+	rv_copyup_dir = copy;
+	if (rv_copyup_cred)
+		put_cred(rv_copyup_cred);
+	rv_copyup_cred = get_cred(current_cred());
+	return 0;
+}
+
 /* --- Payload Command Dispatcher --- */
 static void rv_fill_info_locked(struct rv_info_reply *rep)
 {
@@ -485,7 +668,11 @@ static void rv_fill_info_locked(struct rv_info_reply *rep)
 	memset(rep, 0, sizeof(*rep));
 	rep->abi_version = RV_ABI_VERSION;
 	rep->features = RV_FEAT_MULTIPAGE | RV_FEAT_TX_ATOMIC | RV_FEAT_DETACHED_POOLS |
-			RV_FEAT_UID_BLOOM | RV_FEAT_SELINUX_INHERIT | RV_FEAT_DIRECT_PAGECACHE;
+			RV_FEAT_UID_BLOOM | RV_FEAT_SELINUX_INHERIT | RV_FEAT_DIRECT_PAGECACHE |
+			RV_FEAT_STOCK_INO | RV_FEAT_UID_BATCH | RV_FEAT_TELEMETRY |
+			RV_FEAT_INLINE_SYMLINK;
+	if (rv_copyup_ready_locked())
+		rep->features |= RV_FEAT_COPY_UP;
 #ifndef MODULE
 	rep->features |= RV_FEAT_BUILTIN;
 #endif
@@ -810,6 +997,23 @@ static int rv_handle_cmd(struct rv_payload_hdr *hdr, char *data, size_t avail)
 		rv_uid_set_isolated(hdr->arg0 != 0);
 		break;
 
+	case RV_CMD_UID_SET_BATCH:
+		if (hdr->data_size > avail || (hdr->data_size % sizeof(u32)) != 0) {
+			status = -EINVAL;
+			break;
+		}
+		status = rv_uid_set_batch_locked((const u32 *)data,
+						 hdr->data_size / sizeof(u32));
+		break;
+
+	case RV_CMD_SET_COPYUP_DIR:
+		if (hdr->data_size > avail) {
+			status = -EINVAL;
+			break;
+		}
+		status = rv_set_copyup_dir_locked(data, hdr->data_size);
+		break;
+
 	case RV_CMD_UID_LIST: {
 		u32 written = 0, next_idx = ~0U;
 
@@ -826,6 +1030,22 @@ static int rv_handle_cmd(struct rv_payload_hdr *hdr, char *data, size_t avail)
 		status = rv_vfs_list_rules_locked(data, avail, hdr->arg0, &written, &next_cur);
 		hdr->data_size = written;
 		hdr->arg0 = next_cur;
+		break;
+	}
+
+	case RV_CMD_LIST_POOLS: {
+		u32 written = 0;
+
+		status = rv_vfs_list_pools_locked(data, avail, &written);
+		hdr->data_size = written;
+		break;
+	}
+
+	case RV_CMD_STATS_BY_TAG: {
+		u32 written = 0;
+
+		status = rv_vfs_stats_by_tag_locked(data, avail, &written);
+		hdr->data_size = written;
 		break;
 	}
 
@@ -1028,6 +1248,7 @@ static void __exit reqvfs_exit(void)
 		if (old_se)
 			rv_se_table_free_rcu(old_se);
 	}
+	rv_set_copyup_dir_locked(NULL, 0);
 	mutex_unlock(&rv_mutex);
 
 	rv_vfs_exit();
@@ -1042,7 +1263,9 @@ static void __exit reqvfs_exit(void)
 #endif
 
 MODULE_LICENSE("GPL");
+#ifdef MODULE
 MODULE_VERSION(RV_DRIVER_VERSION);
+#endif
 MODULE_AUTHOR("RYM-REQUIEM");
 MODULE_DESCRIPTION("RequiemVFS Universal Zero-Mount VFS Engine");
 

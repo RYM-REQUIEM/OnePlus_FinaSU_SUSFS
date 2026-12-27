@@ -163,6 +163,14 @@ struct rv_syms {
 	int (*generic_rw_mmap)(struct file *file, struct vm_area_struct *vma);
 	ssize_t (*vfs_getxattr)(struct dentry *dentry, struct inode *inode,
 				const char *name, void *value, size_t size RV_XATTR_FLAGS_ARG);
+	int (*vfs_setxattr)(RV_IDMAP_ARG struct dentry *dentry, const char *name,
+			    const void *value, size_t size, int flags);
+	int (*vfs_removexattr)(RV_IDMAP_ARG struct dentry *dentry, const char *name);
+	void (*shrink_dcache_parent)(struct dentry *parent);
+	struct file *(*filp_open)(const char *filename, int flags, umode_t mode);
+	int (*filp_close)(struct file *filp, fl_owner_t id);
+	ssize_t (*kernel_read)(struct file *file, void *buf, size_t count, loff_t *pos);
+	ssize_t (*kernel_write)(struct file *file, const void *buf, size_t count, loff_t *pos);
 	void (*erofs_unregister_sysfs)(struct super_block *sb);
 	struct atomic_notifier_head *panic_notifier_list;
 	int (*atomic_notifier_reg)(struct atomic_notifier_head *nh, struct notifier_block *nb);
@@ -196,6 +204,8 @@ extern atomic64_t rv_epoch;
 extern atomic64_t rv_hits_lookup;
 extern atomic64_t rv_hits_open;
 extern bool rv_shutting_down;
+extern char *rv_copyup_dir;
+extern const struct cred *rv_copyup_cred;
 
 int rv_resolve_symbols(void);
 void rv_refresh_nomount_syms(void);
@@ -207,6 +217,26 @@ struct vfsmount *rv_mntget(struct vfsmount *mnt);
 struct dentry *rv_lookup_one(const char *name, struct dentry *base, int len);
 ssize_t rv_vfs_getxattr(struct dentry *dentry, struct inode *inode,
 			const char *name, void *value, size_t size);
+int rv_vfs_setxattr(RV_IDMAP_ARG struct dentry *dentry, const char *name,
+		    const void *value, size_t size, int flags);
+int rv_vfs_removexattr(RV_IDMAP_ARG struct dentry *dentry, const char *name);
+void rv_shrink_dcache_parent(struct dentry *parent);
+struct file *rv_filp_open(const char *filename, int flags, umode_t mode);
+int rv_filp_close(struct file *filp, fl_owner_t id);
+ssize_t rv_kernel_read(struct file *file, void *buf, size_t count, loff_t *pos);
+ssize_t rv_kernel_write(struct file *file, const void *buf, size_t count, loff_t *pos);
+bool rv_copyup_ready_locked(void);
+int rv_set_copyup_dir_locked(const char *dir, size_t len);
+
+static inline const char *rv_xattr_full_name(const struct xattr_handler *handler,
+					     const char *name)
+{
+	if (!handler)
+		return name;
+	if (handler->prefix)
+		return name ? (name - strlen(handler->prefix)) : handler->prefix;
+	return handler->name ? handler->name : name;
+}
 int rv_generic_mmap(struct file *file, struct vm_area_struct *vma, bool writable);
 void rv_erofs_unregister_sysfs(struct super_block *sb);
 int rv_mod_refcount(void);
@@ -304,6 +334,7 @@ bool rv_is_uid_blocked_rcu(uid_t uid);
 bool rv_is_uid_blocked(uid_t uid);
 int rv_uid_add_locked(uid_t uid);
 int rv_uid_del_locked(uid_t uid);
+int rv_uid_set_batch_locked(const u32 *uids, u32 count);
 void rv_uid_clear_locked(void);
 u32 rv_uid_count_locked(void);
 int rv_uid_list_copy(u32 *dst, u32 max_items, u32 start_idx, u32 *out_written, u32 *out_next);
@@ -421,6 +452,8 @@ int rv_vfs_apply_tx_locked(struct rv_tx_state *tx);
 void rv_vfs_clear_locked(u32 clear_flags);
 int rv_vfs_list_rules_locked(void *buf, size_t avail, u32 cursor,
 			     u32 *out_written, u32 *out_next);
+int rv_vfs_list_pools_locked(void *buf, size_t avail, u32 *out_written);
+int rv_vfs_stats_by_tag_locked(void *buf, size_t avail, u32 *out_written);
 void rv_vfs_get_counts_locked(u32 *out_rules, u32 *out_opaque);
 
 /* --- Stealth, SELinux AVC & Panic Notifier (reqvfs_stealth.c) --- */

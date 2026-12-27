@@ -41,6 +41,62 @@ static atomic64_t rv_ino_seq = ATOMIC64_INIT(0x20000000ULL);
 static u32 rv_total_rules;
 static u32 rv_total_opaque;
 
+#define RV_MAX_TAG_SLOTS 128
+
+struct rv_tag_slot {
+	atomic_t tag;
+	atomic64_t hits_lookup;
+	atomic64_t hits_open;
+};
+
+static struct rv_tag_slot rv_tag_slots[RV_MAX_TAG_SLOTS];
+
+static struct rv_tag_slot *rv_tag_slot_get(u16 tag)
+{
+	u32 start, i;
+
+	if (!tag)
+		return NULL;
+	start = (u32)(tag * 2654435761U) & (RV_MAX_TAG_SLOTS - 1);
+	for (i = 0; i < RV_MAX_TAG_SLOTS; i++) {
+		struct rv_tag_slot *s = &rv_tag_slots[(start + i) & (RV_MAX_TAG_SLOTS - 1)];
+		int cur = atomic_read(&s->tag);
+
+		if (cur == (int)tag)
+			return s;
+		if (cur == 0 && atomic_cmpxchg(&s->tag, 0, (int)tag) == 0)
+			return s;
+	}
+	return NULL;
+}
+
+static inline void rv_tag_hit_lookup(u16 tag)
+{
+	struct rv_tag_slot *s = rv_tag_slot_get(tag);
+
+	if (s)
+		atomic64_inc(&s->hits_lookup);
+}
+
+static inline void rv_tag_hit_open(u16 tag)
+{
+	struct rv_tag_slot *s = rv_tag_slot_get(tag);
+
+	if (s)
+		atomic64_inc(&s->hits_open);
+}
+
+static void rv_tag_stats_reset(void)
+{
+	u32 i;
+
+	for (i = 0; i < RV_MAX_TAG_SLOTS; i++) {
+		atomic_set(&rv_tag_slots[i].tag, 0);
+		atomic64_set(&rv_tag_slots[i].hits_lookup, 0);
+		atomic64_set(&rv_tag_slots[i].hits_open, 0);
+	}
+}
+
 struct rv_dir_ops {
 	const struct inode_operations *orig_iop;
 	const struct file_operations *orig_fop;
@@ -77,9 +133,12 @@ struct rv_inode_info {
 	struct rv_pool *pool;
 	struct rv_node *node;
 	char *stock_se_ctx;
+	char *inline_link;
 	u16 stock_se_len;
+	u16 inline_link_len;
 	u16 se_ctx_id;
 	u16 pool_id;
+	u16 mod_tag;
 	u32 rule_flags;
 	u32 override_mode;
 	u32 override_uid;
@@ -105,9 +164,12 @@ struct rv_rule_resolved {
 	struct rv_pool *pool;
 	struct rv_node *node;
 	char *stock_se_ctx;
+	char *inline_link;
 	u16 stock_se_len;
+	u16 inline_link_len;
 	u16 se_ctx_id;
 	u16 pool_id;
+	u16 mod_tag;
 	u32 override_mode;
 	u32 override_uid;
 	u32 override_gid;
@@ -545,6 +607,7 @@ static bool rv_resolve_rule_rcu(struct rv_node *node, uid_t fsuid,
 	out->pool = rule->pool;
 	out->pool_id = rule->pool_id;
 	out->se_ctx_id = rule->se_ctx_id;
+	out->mod_tag = rule->mod_tag;
 	out->override_mode = rule->override_mode;
 	out->override_uid = rule->override_uid;
 	out->override_gid = rule->override_gid;
@@ -554,11 +617,22 @@ static bool rv_resolve_rule_rcu(struct rv_node *node, uid_t fsuid,
 	out->has_stock_times = rule->has_stock_times;
 	out->stock_se_ctx = NULL;
 	out->stock_se_len = 0;
+	out->inline_link = NULL;
+	out->inline_link_len = 0;
 
 	if (rule->stock_se_ctx && rule->stock_se_len) {
 		out->stock_se_ctx = kmemdup(rule->stock_se_ctx, rule->stock_se_len, GFP_ATOMIC);
 		if (out->stock_se_ctx)
 			out->stock_se_len = rule->stock_se_len;
+	}
+	if ((rule->flags & RV_F_INLINE_SYMLINK) && rule->r_path_str) {
+		size_t llen = strlen(rule->r_path_str);
+
+		if (llen > 0 && llen < PATH_MAX) {
+			out->inline_link = kmemdup_nul(rule->r_path_str, llen, GFP_ATOMIC);
+			if (out->inline_link)
+				out->inline_link_len = (u16)llen;
+		}
 	}
 
 	out->node = (rule->flags & RV_F_WHITEOUT) ? NULL : node;
@@ -633,6 +707,22 @@ static void rv_init_virtual_inode(struct inode *inode, struct rv_inode_info *inf
 #endif
 		inode->i_flags |= (r_inode->i_flags & (S_IMMUTABLE | S_SYNC | S_DIRSYNC | S_APPEND | S_VERITY));
 		info->direct_ok = rv_is_direct_fs(r_inode->i_sb);
+	} else if (info->inline_link) {
+		info->direct_ok = false;
+		inode->i_mode = S_IFLNK | 0777;
+		inode->i_size = info->inline_link_len;
+		inode->i_blocks = 0;
+		inode->i_uid = (info->override_uid != RV_OWNER_INHERIT) ?
+			make_kuid(&init_user_ns, info->override_uid) : GLOBAL_ROOT_UID;
+		inode->i_gid = (info->override_gid != RV_OWNER_INHERIT) ?
+			make_kgid(&init_user_ns, info->override_gid) : GLOBAL_ROOT_GID;
+		set_nlink(inode, 1);
+		if (info->has_stock_times)
+			rv_write_inode_times(inode, &info->stock_atime,
+					     &info->stock_mtime, &info->stock_ctime);
+		inode->i_link = info->inline_link;
+		inode->i_op = &rv_file_iops;
+		inode->i_fop = NULL;
 	} else {
 		info->direct_ok = false;
 		inode->i_mode = S_IFDIR | (info->override_mode ? (info->override_mode & 0777) : 0755);
@@ -670,6 +760,7 @@ static void rv_info_free_work_fn(struct work_struct *w)
 		rv_pool_put(info->pool);
 	rv_node_put(info->node);
 	kfree(info->stock_se_ctx);
+	kfree(info->inline_link);
 	kfree(info);
 	kfree(fw);
 }
@@ -687,6 +778,7 @@ static void rv_info_rcu_cb(struct rcu_head *head)
 	}
 	kfree(fw);
 	kfree(info->stock_se_ctx);
+	kfree(info->inline_link);
 	kfree(info);
 }
 
@@ -850,8 +942,11 @@ static struct dentry *rv_materialize(struct inode *dir, struct dentry *dentry,
 		info->node = ri->node;
 		info->stock_se_ctx = ri->stock_se_ctx;
 		info->stock_se_len = ri->stock_se_len;
+		info->inline_link = ri->inline_link;
+		info->inline_link_len = ri->inline_link_len;
 		info->se_ctx_id = ri->se_ctx_id;
 		info->pool_id = ri->pool_id;
+		info->mod_tag = ri->mod_tag;
 		info->rule_flags = ri->flags;
 		info->override_mode = ri->override_mode;
 		info->override_uid = ri->override_uid;
@@ -870,6 +965,7 @@ static struct dentry *rv_materialize(struct inode *dir, struct dentry *dentry,
 	}
 
 	atomic64_inc(&rv_hits_lookup);
+	rv_tag_hit_lookup(ri->mod_tag);
 	res = d_splice_alias(inode, dentry);
 	if (!IS_ERR(res))
 		rv_hijack_dentry_ops(dir, res ? res : dentry, true);
@@ -884,6 +980,7 @@ negative_dentry:
 
 out_put:
 	kfree(ri->stock_se_ctx);
+	kfree(ri->inline_link);
 	if (ri->node)
 		rv_node_put(ri->node);
 	if (ri->pool)
@@ -891,6 +988,213 @@ out_put:
 	if (ri->r_path.dentry)
 		rv_path_put(&ri->r_path);
 	return res;
+}
+
+/* --- In-kernel Copy-Up (transparent write over RO/EROFS pool -> host copyup_dir) --- */
+static u64 rv_fnv1a64(const char *s, size_t len)
+{
+	u64 h = 14695981039346656037ULL;
+	size_t i;
+
+	for (i = 0; i < len; i++) {
+		h ^= (u8)s[i];
+		h *= 1099511628211ULL;
+	}
+	return h;
+}
+
+static int rv_build_copyup_path(const char *base_dir, const char *vpath,
+				char *out, size_t out_sz)
+{
+	const char *slash, *bname;
+	char safe[65];
+	size_t i, j = 0, blen;
+	u64 h;
+
+	if (!base_dir || !base_dir[0] || !vpath || !vpath[0])
+		return -EINVAL;
+	h = rv_fnv1a64(vpath, strlen(vpath));
+	slash = strrchr(vpath, '/');
+	bname = (slash && slash[1]) ? (slash + 1) : "file";
+	blen = strlen(bname);
+	for (i = 0; i < blen && j < sizeof(safe) - 1; i++) {
+		char c = bname[i];
+
+		if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		    (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')
+			safe[j++] = c;
+		else
+			safe[j++] = '_';
+	}
+	safe[j] = '\0';
+	if (snprintf(out, out_sz, "%s/%016llx_%s", base_dir,
+		     (unsigned long long)h, safe) >= (int)out_sz)
+		return -ENAMETOOLONG;
+	return 0;
+}
+
+static int rv_perform_copy_up(struct inode *inode, struct rv_inode_info *info, bool trunc)
+{
+	char *dst_path = NULL;
+	void *kbuf = NULL;
+	const struct cred *old_cred = NULL;
+	struct file *dst_f = NULL, *src_f = NULL;
+	struct path new_path = { NULL, NULL };
+	struct path old_path = { NULL, NULL };
+	struct rv_pool *old_pool = NULL;
+	struct rv_rule_array *old_ra = NULL, *na = NULL;
+	umode_t mode;
+	int err = 0;
+
+	mutex_lock(&rv_mutex);
+	if ((info->rule_flags & RV_F_WRITABLE) && info->pool_id == 0) {
+		mutex_unlock(&rv_mutex);
+		return 0;
+	}
+	if (!rv_copyup_dir || !rv_copyup_cred || !rv_copyup_ready_locked() ||
+	    !info->node || !info->r_path.dentry || !info->r_inode ||
+	    !S_ISREG(info->r_inode->i_mode)) {
+		mutex_unlock(&rv_mutex);
+		return -EROFS;
+	}
+
+	dst_path = kmalloc(PATH_MAX, GFP_KERNEL);
+	if (!dst_path) {
+		mutex_unlock(&rv_mutex);
+		return -ENOMEM;
+	}
+	err = rv_build_copyup_path(rv_copyup_dir, info->node->path, dst_path, PATH_MAX);
+	if (err)
+		goto out_unlock;
+
+	mode = info->override_mode ? (info->override_mode & 0777) : (info->r_inode->i_mode & 0777);
+	mode |= 0600;
+
+	old_cred = override_creds(rv_copyup_cred);
+	dst_f = rv_filp_open(dst_path, O_CREAT | O_RDWR | (trunc ? O_TRUNC : 0), mode);
+	if (IS_ERR(dst_f)) {
+		err = PTR_ERR(dst_f);
+		dst_f = NULL;
+		goto out_revert;
+	}
+
+	if (!trunc && i_size_read(file_inode(dst_f)) == 0 && i_size_read(info->r_inode) > 0) {
+		loff_t rpos = 0, wpos = 0;
+
+		kbuf = kmalloc(16384, GFP_KERNEL);
+		if (!kbuf) {
+			err = -ENOMEM;
+			goto out_close;
+		}
+		src_f = rv_dentry_open(&info->r_path, O_RDONLY, rv_copyup_cred);
+		if (IS_ERR(src_f)) {
+			err = PTR_ERR(src_f);
+			src_f = NULL;
+			goto out_close;
+		}
+		for (;;) {
+			ssize_t nr = rv_kernel_read(src_f, kbuf, 16384, &rpos);
+			ssize_t nw;
+
+			if (nr < 0) {
+				err = (int)nr;
+				break;
+			}
+			if (nr == 0)
+				break;
+			nw = rv_kernel_write(dst_f, kbuf, (size_t)nr, &wpos);
+			if (nw != nr) {
+				err = nw < 0 ? (int)nw : -EIO;
+				break;
+			}
+		}
+		fput(src_f);
+		src_f = NULL;
+		if (err)
+			goto out_close;
+	}
+
+	rv_filp_close(dst_f, NULL);
+	dst_f = NULL;
+
+	err = rv_kern_path(dst_path, LOOKUP_FOLLOW, &new_path);
+	if (err)
+		goto out_revert;
+	revert_creds(old_cred);
+	old_cred = NULL;
+
+	/* Swap virtual inode backing to writable host copy-up file */
+	old_path = info->r_path;
+	old_pool = info->pool;
+	info->r_path = new_path;
+	info->r_inode = d_backing_inode(new_path.dentry);
+	info->pool = NULL;
+	info->pool_id = 0;
+	info->rule_flags |= RV_F_WRITABLE;
+	info->direct_ok = rv_is_direct_fs(info->r_inode->i_sb);
+	inode->i_mapping = info->r_inode->i_mapping;
+	i_size_write(inode, i_size_read(info->r_inode));
+
+	/* Update owning node's rule array so future lookups hit the copy-up file */
+	old_ra = rcu_dereference_protected(info->node->rules, lockdep_is_held(&rv_mutex));
+	if (old_ra && old_ra->count > 0) {
+		na = kzalloc(sizeof(*na) + (size_t)old_ra->count * sizeof(struct rv_rule), GFP_KERNEL);
+		if (na) {
+			int i;
+
+			na->count = old_ra->count;
+			na->uid_count = old_ra->uid_count;
+			for (i = 0; i < old_ra->count; i++) {
+				struct rv_rule c = old_ra->rules[i];
+
+				if (c.mod_tag == info->mod_tag && (c.flags & RV_F_COPY_UP)) {
+					c.r_path.mnt = rv_mntget(new_path.mnt);
+					c.r_path.dentry = dget(new_path.dentry);
+					c.pool = NULL;
+					c.pool_id = 0;
+					c.flags |= RV_F_WRITABLE;
+					c.r_path_str = kstrdup(dst_path, GFP_KERNEL);
+				} else {
+					if (c.r_path.dentry) {
+						c.r_path.mnt = rv_mntget(c.r_path.mnt);
+						dget(c.r_path.dentry);
+					}
+					if (c.pool)
+						rv_pool_get(c.pool);
+					c.r_path_str = c.r_path_str ? kstrdup(c.r_path_str, GFP_KERNEL) : NULL;
+				}
+				c.stock_se_ctx = (c.stock_se_ctx && c.stock_se_len) ?
+					kmemdup(c.stock_se_ctx, c.stock_se_len, GFP_KERNEL) : NULL;
+				na->rules[i] = c;
+			}
+			rcu_assign_pointer(info->node->rules, na);
+			rv_retire_rule_array(old_ra);
+		}
+	}
+
+	mutex_unlock(&rv_mutex);
+	kfree(kbuf);
+	kfree(dst_path);
+	if (old_path.dentry || old_pool) {
+		synchronize_rcu();
+		if (old_path.dentry)
+			rv_path_put(&old_path);
+		if (old_pool)
+			rv_pool_put(old_pool);
+	}
+	return 0;
+
+out_close:
+	if (dst_f)
+		rv_filp_close(dst_f, NULL);
+out_revert:
+	if (old_cred)
+		revert_creds(old_cred);
+out_unlock:
+	mutex_unlock(&rv_mutex);
+	kfree(kbuf);
+	kfree(dst_path);
+	return err;
 }
 
 /* --- File operations --- */
@@ -907,10 +1211,19 @@ static int rv_file_open(struct inode *inode, struct file *file)
 		return 0;
 	}
 	if ((file->f_flags & (O_WRONLY | O_RDWR | O_TRUNC | O_APPEND)) &&
-	    (!(info->rule_flags & RV_F_WRITABLE) || info->pool_id != 0))
-		return -EROFS;
+	    (!(info->rule_flags & RV_F_WRITABLE) || info->pool_id != 0)) {
+		if (info->rule_flags & RV_F_COPY_UP) {
+			int cerr = rv_perform_copy_up(inode, info, !!(file->f_flags & O_TRUNC));
+
+			if (cerr)
+				return cerr;
+		} else {
+			return -EROFS;
+		}
+	}
 
 	atomic64_inc(&rv_hits_open);
+	rv_tag_hit_open(info->mod_tag);
 	r_inode = info->r_inode;
 	if (r_inode && r_inode->i_nlink && rv_can_read_direct(inode, file, info, r_inode)) {
 		loff_t sz = i_size_read(r_inode);
@@ -1005,6 +1318,34 @@ static int rv_file_mmap(struct file *file, struct vm_area_struct *vma)
 	bool writable = info && (info->rule_flags & RV_F_WRITABLE) && info->pool_id == 0;
 
 	return rv_generic_mmap(file, vma, writable);
+}
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
+static int rv_file_mmap_prepare(struct vm_area_desc *desc)
+{
+	struct rv_inode_info *info = READ_ONCE(file_inode(desc->file)->i_private);
+	bool writable = info && (info->rule_flags & RV_F_WRITABLE) && info->pool_id == 0;
+
+	if (!writable && (desc->vm_flags & VM_SHARED) && (desc->vm_flags & VM_MAYWRITE))
+		return -EROFS;
+	return generic_file_mmap_prepare(desc);
+}
+#endif
+
+static long rv_file_fallocate(struct file *file, int mode, loff_t offset, loff_t len)
+{
+	struct file *rf = file->private_data;
+	struct rv_inode_info *info = READ_ONCE(file_inode(file)->i_private);
+	long ret;
+
+	if (!info || !(info->rule_flags & RV_F_WRITABLE) || info->pool_id != 0)
+		return -EROFS;
+	if (!rf || !rf->f_op || !rf->f_op->fallocate)
+		return -EOPNOTSUPP;
+	ret = rf->f_op->fallocate(rf, mode, offset, len);
+	if (ret == 0)
+		i_size_write(file_inode(file), i_size_read(file_inode(rf)));
+	return ret;
 }
 
 static ssize_t rv_file_splice_read(struct file *in, loff_t *ppos,
@@ -1150,12 +1491,22 @@ static int rv_setattr(RV_IDMAP_ARG struct dentry *dentry, struct iattr *attr)
 
 	if (unlikely(!info))
 		return -EIO;
-	if (!(info->rule_flags & RV_F_WRITABLE) || info->pool_id != 0 || !info->r_path.dentry)
+	if (!(info->rule_flags & RV_F_WRITABLE) || info->pool_id != 0) {
+		if (info->rule_flags & RV_F_COPY_UP) {
+			err = rv_perform_copy_up(v_inode, info,
+						 (attr->ia_valid & ATTR_SIZE) && attr->ia_size == 0);
+			if (err)
+				return err;
+		} else {
+			return -EROFS;
+		}
+	}
+	if (!info->r_path.dentry)
 		return -EROFS;
 
 	r_inode = info->r_inode;
 	inode_lock(r_inode);
-	err = notify_change(RV_IDMAP_CALL info->r_path.dentry, attr, NULL);
+	err = notify_change(RV_IDMAP_PATH(info->r_path) info->r_path.dentry, attr, NULL);
 	inode_unlock(r_inode);
 	if (!err) {
 		if (attr->ia_valid & ATTR_SIZE)
@@ -1172,7 +1523,11 @@ static const char *rv_get_link(struct dentry *dentry, struct inode *inode,
 	struct rv_inode_info *info = READ_ONCE(inode->i_private);
 	struct inode *r_inode;
 
-	if (unlikely(!info || !info->r_path.dentry))
+	if (unlikely(!info))
+		return ERR_PTR(-ECHILD);
+	if (info->inline_link)
+		return info->inline_link;
+	if (unlikely(!info->r_path.dentry))
 		return ERR_PTR(-ECHILD);
 	r_inode = info->r_inode;
 	if (unlikely(!r_inode || !r_inode->i_nlink))
@@ -1194,38 +1549,7 @@ static int rv_virtual_xattr_get(struct rv_inode_info *info, const char *full_nam
 		const char *chosen = NULL;
 		size_t clen = 0;
 
-		/* 1) Check backing xattr if usable (non-data/non-ksu label) */
-		if (info->r_path.dentry && info->r_inode) {
-			n = rv_vfs_getxattr(info->r_path.dentry, info->r_inode,
-					    "security.selinux", sbuf, sizeof(sbuf) - 1);
-			if (n > 0 && n < (ssize_t)sizeof(sbuf)) {
-				size_t raw = sbuf[n - 1] ? (size_t)n : (size_t)(n - 1);
-
-				sbuf[raw] = '\0';
-				if (rv_selinux_ctx_usable(sbuf)) {
-					clen = raw + 1;
-					if (!buffer || !size)
-						return (int)clen;
-					if (size < clen)
-						return -ERANGE;
-					memcpy(buffer, sbuf, clen);
-					return (int)clen;
-				}
-			}
-		}
-
-		/* 2) Stock-inherited SELinux context captured from stock target/parent */
-		if (info->stock_se_ctx && info->stock_se_len) {
-			clen = info->stock_se_len;
-			if (!buffer || !size)
-				return (int)clen;
-			if (size < clen)
-				return -ERANGE;
-			memcpy(buffer, info->stock_se_ctx, clen);
-			return (int)clen;
-		}
-
-		/* 3) Interned SELinux fallback table */
+		/* 1) Explicit interned SELinux context override */
 		if (info->se_ctx_id > 0) {
 			u16 tlen = 0;
 
@@ -1247,6 +1571,37 @@ static int rv_virtual_xattr_get(struct rv_inode_info *info, const char *full_nam
 			}
 			rcu_read_unlock();
 		}
+
+		/* 2) Stock-inherited SELinux context captured from stock target/parent */
+		if (info->stock_se_ctx && info->stock_se_len) {
+			clen = info->stock_se_len;
+			if (!buffer || !size)
+				return (int)clen;
+			if (size < clen)
+				return -ERANGE;
+			memcpy(buffer, info->stock_se_ctx, clen);
+			return (int)clen;
+		}
+
+		/* 3) Usable backing xattr fallback (when stock target/parent had none) */
+		if (info->r_path.dentry && info->r_inode) {
+			n = rv_vfs_getxattr(info->r_path.dentry, info->r_inode,
+					    "security.selinux", sbuf, sizeof(sbuf) - 1);
+			if (n > 0 && n < (ssize_t)sizeof(sbuf)) {
+				size_t raw = sbuf[n - 1] ? (size_t)n : (size_t)(n - 1);
+
+				sbuf[raw] = '\0';
+				if (rv_selinux_ctx_usable(sbuf)) {
+					clen = raw + 1;
+					if (!buffer || !size)
+						return (int)clen;
+					if (size < clen)
+						return -ERANGE;
+					memcpy(buffer, sbuf, clen);
+					return (int)clen;
+				}
+			}
+		}
 		return -ENODATA;
 	}
 
@@ -1266,7 +1621,7 @@ static int rv_xattr_get(const struct xattr_handler *handler, struct dentry *dent
 
 		if (unlikely(!info))
 			return -ENODATA;
-		return rv_virtual_xattr_get(info, xattr_full_name(handler, name), buffer, size);
+		return rv_virtual_xattr_get(info, rv_xattr_full_name(handler, name), buffer, size);
 	}
 	return proxy->orig->get(proxy->orig, dentry, inode, name, buffer, size RV_XATTR_FLAGS_VAL);
 }
@@ -1282,7 +1637,7 @@ static int rv_xattr__get(const struct xattr_handler *handler, struct dentry *den
 
 		if (unlikely(!info))
 			return -ENODATA;
-		return rv_virtual_xattr_get(info, xattr_full_name(handler, name), buffer, size);
+		return rv_virtual_xattr_get(info, rv_xattr_full_name(handler, name), buffer, size);
 	}
 	if (proxy->orig->__get)
 		return proxy->orig->__get(proxy->orig, dentry, inode, name, buffer, size);
@@ -1303,10 +1658,10 @@ static int rv_xattr_set(const struct xattr_handler *handler, RV_IDMAP_ARG struct
 		    !info->r_path.dentry || sb_rdonly(info->r_inode->i_sb))
 			return -EROFS;
 		if (buffer)
-			return vfs_setxattr(RV_IDMAP_PATH(info->r_path) info->r_path.dentry,
-					    xattr_full_name(handler, name), buffer, size, flags);
-		return vfs_removexattr(RV_IDMAP_PATH(info->r_path) info->r_path.dentry,
-				       xattr_full_name(handler, name));
+			return rv_vfs_setxattr(RV_IDMAP_PATH(info->r_path) info->r_path.dentry,
+					       rv_xattr_full_name(handler, name), buffer, size, flags);
+		return rv_vfs_removexattr(RV_IDMAP_PATH(info->r_path) info->r_path.dentry,
+					  rv_xattr_full_name(handler, name));
 	}
 	return proxy->orig->set(proxy->orig, RV_IDMAP_CALL dentry, inode, name, buffer, size, flags);
 }
@@ -1685,9 +2040,22 @@ static struct dentry *rv_dir_lookup(struct inode *dir, struct dentry *dentry, un
 			rv_pool_get(ri.pool);
 		ri.pool_id = info->pool_id;
 		ri.se_ctx_id = info->se_ctx_id;
-		ri.override_uid = RV_OWNER_INHERIT;
-		ri.override_gid = RV_OWNER_INHERIT;
-		ri.v_ino = d_inode(backing)->i_ino;
+		ri.mod_tag = info->mod_tag;
+		ri.flags = info->rule_flags & (RV_F_WRITABLE | RV_F_PRESERVE_DAC | RV_F_STOCK_TIMES);
+		ri.override_uid = info->override_uid;
+		ri.override_gid = info->override_gid;
+		if (info->has_stock_times) {
+			ri.stock_atime = info->stock_atime;
+			ri.stock_mtime = info->stock_mtime;
+			ri.stock_ctime = info->stock_ctime;
+			ri.has_stock_times = true;
+		}
+		if (info->stock_se_ctx && info->stock_se_len) {
+			ri.stock_se_ctx = kmemdup(info->stock_se_ctx, info->stock_se_len, GFP_KERNEL);
+			if (ri.stock_se_ctx)
+				ri.stock_se_len = info->stock_se_len;
+		}
+		ri.v_ino = (unsigned long)atomic64_inc_return(&rv_ino_seq);
 		ri.key = (unsigned long)backing;
 		ri.backing_child = true;
 		res = rv_materialize(dir, dentry, &ri, flags);
@@ -1894,7 +2262,8 @@ static const struct file_operations rv_file_fops_mmap_prepare = {
 	.release = rv_file_release,
 	.read_iter = rv_file_read_iter,
 	.write_iter = rv_file_write_iter,
-	.mmap_prepare = generic_file_mmap_prepare,
+	.mmap_prepare = rv_file_mmap_prepare,
+	.fallocate = rv_file_fallocate,
 	.unlocked_ioctl = rv_file_unlocked_ioctl,
 #ifdef CONFIG_COMPAT
 	.compat_ioctl = rv_file_compat_ioctl,
@@ -1913,6 +2282,7 @@ static const struct file_operations rv_file_fops = {
 	.read_iter = rv_file_read_iter,
 	.write_iter = rv_file_write_iter,
 	.mmap = rv_file_mmap,
+	.fallocate = rv_file_fallocate,
 	.unlocked_ioctl = rv_file_unlocked_ioctl,
 #ifdef CONFIG_COMPAT
 	.compat_ioctl = rv_file_compat_ioctl,
@@ -2743,34 +3113,63 @@ static int rv_insert_rule_locked(const struct rv_rule_wire *w, const char *vpath
 	nr.se_ctx_id = w->se_ctx_id;
 	nr.mod_tag = w->mod_tag;
 
-	if (!(w->flags & RV_F_WHITEOUT) && w->rpath_len > 0 && rpath && rpath[0]) {
+	if ((w->flags & RV_F_INLINE_SYMLINK) && !(w->flags & RV_F_WHITEOUT)) {
+		if (!w->rpath_len || !rpath || !rpath[0])
+			return -EINVAL;
 		nr.r_path_str = kmemdup_nul(rpath, w->rpath_len, GFP_KERNEL);
 		if (!nr.r_path_str)
 			return -ENOMEM;
+		nr.pool_id = 0;
+		nr.flags |= RV_F_SYMLINK;
+		nr.d_type = DT_LNK;
+	} else if (!(w->flags & RV_F_WHITEOUT) && w->rpath_len > 0 && rpath && rpath[0]) {
+		bool bound_copyup = false;
 
-		if (w->pool_id == 0) {
-			unsigned int lflags = (w->flags & RV_F_SYMLINK) ? 0 : LOOKUP_FOLLOW;
+		/* If copy-up target already exists on disk (e.g. across reboot), bind it directly */
+		if ((w->flags & RV_F_COPY_UP) && rv_copyup_dir) {
+			char *cu_path = kmalloc(PATH_MAX, GFP_KERNEL);
 
-			err = rv_kern_path(nr.r_path_str, lflags, &nr.r_path);
-			if (err) {
-				kfree(nr.r_path_str);
-				return err;
+			if (cu_path) {
+				if (rv_build_copyup_path(rv_copyup_dir, vpath, cu_path, PATH_MAX) == 0 &&
+				    rv_kern_path(cu_path, LOOKUP_FOLLOW, &nr.r_path) == 0) {
+					nr.r_path_str = kstrdup(cu_path, GFP_KERNEL);
+					nr.pool_id = 0;
+					nr.flags |= RV_F_WRITABLE;
+					bound_copyup = true;
+				}
+				kfree(cu_path);
 			}
-		} else {
-			struct rv_pool *p = (pools && w->pool_id < RV_MAX_POOLS) ?
-					    pools->pools[w->pool_id] : NULL;
+		}
 
-			if (!p) {
-				kfree(nr.r_path_str);
-				return -ENOENT;
+		if (!bound_copyup) {
+			nr.r_path_str = kmemdup_nul(rpath, w->rpath_len, GFP_KERNEL);
+			if (!nr.r_path_str)
+				return -ENOMEM;
+
+			if (w->pool_id == 0) {
+				unsigned int lflags = (w->flags & RV_F_SYMLINK) ? 0 : LOOKUP_FOLLOW;
+
+				err = rv_kern_path(nr.r_path_str, lflags, &nr.r_path);
+				if (err) {
+					kfree(nr.r_path_str);
+					return err;
+				}
+			} else {
+				struct rv_pool *p = (pools && w->pool_id < RV_MAX_POOLS) ?
+						    pools->pools[w->pool_id] : NULL;
+
+				if (!p) {
+					kfree(nr.r_path_str);
+					return -ENOENT;
+				}
+				err = rv_pool_lookup_rel(p, nr.r_path_str, &nr.r_path);
+				if (err) {
+					kfree(nr.r_path_str);
+					return err;
+				}
+				rv_pool_get(p);
+				nr.pool = p;
 			}
-			err = rv_pool_lookup_rel(p, nr.r_path_str, &nr.r_path);
-			if (err) {
-				kfree(nr.r_path_str);
-				return err;
-			}
-			rv_pool_get(p);
-			nr.pool = p;
 		}
 		{
 			struct inode *ri = d_backing_inode(nr.r_path.dentry);
@@ -2811,12 +3210,17 @@ static int rv_insert_rule_locked(const struct rv_rule_wire *w, const char *vpath
 	if (rv_kern_path(vpath, 0, &check_native) == 0) {
 		struct inode *ci = d_backing_inode(check_native.dentry);
 
-		if (ci && S_ISREG(ci->i_mode))
-			node->flags |= RV_NODE_NATIVE_FILE;
+		if (ci) {
+			if (S_ISREG(ci->i_mode))
+				node->flags |= RV_NODE_NATIVE_FILE;
+			/* Clone exact stock st_ino when RV_F_SPOOF_STOCK_INO is set */
+			if ((nr.flags & RV_F_SPOOF_STOCK_INO) && ci->i_ino)
+				node->v_ino = ci->i_ino;
+		}
 		/* If this is an opaque rule targeting an existing stock dir, hook that dir too! */
 		if (ci && S_ISDIR(ci->i_mode) && (nr.flags & RV_F_OPAQUE)) {
 			if (!rv_is_ram_sb(check_native.dentry->d_sb))
-				shrink_dcache_parent(check_native.dentry);
+				rv_shrink_dcache_parent(check_native.dentry);
 			err = rv_hijack_dir_ops(node, ci);
 			if (!err && !node->pinned_path.dentry) {
 				node->pinned_path = check_native;
@@ -3011,6 +3415,17 @@ static void rv_prune_empty_nodes_locked(void)
 			hash_del(&node->ht_node);
 			if (node->parent)
 				rv_detach_child_locked(node->parent, node);
+			/* Break inode->i_op(ops->node) <-> node->pinned_path ref cycle cleanly */
+			if (node->pinned_path.dentry) {
+				struct inode *pi = d_backing_inode(node->pinned_path.dentry);
+
+				if (pi)
+					rv_destroy_hijacked_inode(pi);
+				rv_path_put(&node->pinned_path);
+				node->pinned_path.dentry = NULL;
+				node->pinned_path.mnt = NULL;
+				node->flags &= ~RV_NODE_HAS_ANCHOR;
+			}
 			rv_node_put(node);
 			progress = true;
 		}
@@ -3053,8 +3468,10 @@ static void rv_clear_rules_locked(void)
 		rcu_assign_pointer(node->rules, NULL);
 		node->flags &= ~RV_NODE_HAS_OPAQUE;
 		rv_retire_rule_array(ra);
+		rv_invalidate_target_dentry(node->path);
 	}
 	rv_prune_empty_nodes_locked();
+	rv_tag_stats_reset();
 	rv_recount_stats_locked();
 }
 
@@ -3225,6 +3642,118 @@ int rv_vfs_list_rules_locked(void *buf, size_t avail, u32 cursor,
 out:
 	*out_written = (u32)(p - (char *)buf);
 	*out_next = next_cursor;
+	return 0;
+}
+
+int rv_vfs_list_pools_locked(void *buf, size_t avail, u32 *out_written)
+{
+	struct rv_pool_table *tbl = rcu_dereference_protected(rv_active_pools, lockdep_is_held(&rv_mutex));
+	u32 refs[RV_MAX_POOLS];
+	struct rv_node *node;
+	int bkt;
+	u32 i;
+	char *p = buf;
+	char *end = p + avail;
+
+	memset(refs, 0, sizeof(refs));
+	hash_for_each(rv_nodes_ht, bkt, node, ht_node) {
+		struct rv_rule_array *ra = rcu_dereference_protected(node->rules, lockdep_is_held(&rv_mutex));
+		int j;
+
+		if (!ra)
+			continue;
+		for (j = 0; j < ra->count; j++) {
+			u16 pid = ra->rules[j].pool_id;
+
+			if (pid > 0 && pid < RV_MAX_POOLS)
+				refs[pid]++;
+		}
+	}
+
+	if (tbl) {
+		for (i = 1; i < RV_MAX_POOLS; i++) {
+			struct rv_pool *pool = tbl->pools[i];
+			struct rv_pool_info_wire w;
+
+			if (!pool)
+				continue;
+			if ((size_t)(end - p) < sizeof(w))
+				break;
+			memset(&w, 0, sizeof(w));
+			w.pool_id = pool->pool_id;
+			w.flags = pool->flags;
+			w.rule_refs = refs[i];
+			w.is_loop = pool->is_loop ? 1U : 0U;
+			w.fs_magic = pool->hidden_sb ? (u32)pool->hidden_sb->s_magic : 0U;
+			memcpy(p, &w, sizeof(w));
+			p += sizeof(w);
+		}
+	}
+	*out_written = (u32)(p - (char *)buf);
+	return 0;
+}
+
+int rv_vfs_stats_by_tag_locked(void *buf, size_t avail, u32 *out_written)
+{
+	struct rv_tag_stat_wire *items;
+	u32 n_items = 0, i;
+	struct rv_node *node;
+	int bkt;
+	char *p = buf;
+	char *end = p + avail;
+
+	items = kcalloc(RV_MAX_TAG_SLOTS, sizeof(*items), GFP_KERNEL);
+	if (!items)
+		return -ENOMEM;
+
+	/* Seed with any tags that already recorded traffic */
+	for (i = 0; i < RV_MAX_TAG_SLOTS; i++) {
+		int t = atomic_read(&rv_tag_slots[i].tag);
+
+		if (t > 0 && n_items < RV_MAX_TAG_SLOTS) {
+			items[n_items].mod_tag = (u16)t;
+			items[n_items].hits_lookup = (u64)atomic64_read(&rv_tag_slots[i].hits_lookup);
+			items[n_items].hits_open = (u64)atomic64_read(&rv_tag_slots[i].hits_open);
+			n_items++;
+		}
+	}
+
+	/* Count active rules per tag */
+	hash_for_each(rv_nodes_ht, bkt, node, ht_node) {
+		struct rv_rule_array *ra = rcu_dereference_protected(node->rules, lockdep_is_held(&rv_mutex));
+		int j;
+
+		if (!ra)
+			continue;
+		for (j = 0; j < ra->count; j++) {
+			u16 tag = ra->rules[j].mod_tag;
+			bool found = false;
+
+			if (!tag || (ra->rules[j].flags & RV_F_VIRTUAL_DIR))
+				continue;
+			for (i = 0; i < n_items; i++) {
+				if (items[i].mod_tag == tag) {
+					items[i].rule_count++;
+					found = true;
+					break;
+				}
+			}
+			if (!found && n_items < RV_MAX_TAG_SLOTS) {
+				items[n_items].mod_tag = tag;
+				items[n_items].rule_count = 1;
+				n_items++;
+			}
+		}
+	}
+
+	for (i = 0; i < n_items; i++) {
+		if ((size_t)(end - p) < sizeof(items[i]))
+			break;
+		memcpy(p, &items[i], sizeof(items[i]));
+		p += sizeof(items[i]);
+	}
+	kfree(items);
+	*out_written = (u32)(p - (char *)buf);
 	return 0;
 }
 

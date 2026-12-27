@@ -48,6 +48,11 @@
 #define RV_FEAT_LOOP_STEALTH     (1U << 7)
 #define RV_FEAT_PANIC_GUARD      (1U << 8)
 #define RV_FEAT_DIRECT_PAGECACHE (1U << 9)
+#define RV_FEAT_STOCK_INO        (1U << 10)
+#define RV_FEAT_UID_BATCH        (1U << 11)
+#define RV_FEAT_TELEMETRY        (1U << 12)
+#define RV_FEAT_INLINE_SYMLINK   (1U << 13)
+#define RV_FEAT_COPY_UP          (1U << 14)
 
 /* Transaction flags (RV_CMD_TX_BEGIN arg0) */
 #define RV_TX_FULL_REPLACE   (1U << 0) /* Replace entire rule/pool table atomically */
@@ -62,6 +67,9 @@
 #define RV_F_WRITABLE        (1U << 5) /* Allow write_iter / setattr / fsync on host backing */
 #define RV_F_PRESERVE_DAC    (1U << 6) /* Keep explicit/backing DAC instead of cloning stock */
 #define RV_F_STOCK_TIMES     (1U << 7) /* Clone target partition/stock timestamps */
+#define RV_F_SPOOF_STOCK_INO (1U << 8) /* Clone native stock st_ino on replaced entries */
+#define RV_F_INLINE_SYMLINK  (1U << 9) /* rpath holds symlink target inline in kernel memory */
+#define RV_F_COPY_UP         (1U << 10) /* Transparent in-kernel copy-up on write over RO/pool */
 
 /* Delete flags (rv_del_wire.flags) */
 #define RV_DEL_EXACT         (1U << 0) /* Match vpath + uid/deny range */
@@ -108,9 +116,13 @@ enum rv_cmd {
 	RV_CMD_UID_CLEAR         = 22,
 	RV_CMD_UID_LIST          = 23,
 	RV_CMD_UID_SET_ISOLATED  = 24,
+	RV_CMD_UID_SET_BATCH     = 25,
+	RV_CMD_SET_COPYUP_DIR    = 26,
 
 	/* Diagnostics / inspection / teardown */
 	RV_CMD_LIST_RULES        = 30,
+	RV_CMD_LIST_POOLS        = 31,
+	RV_CMD_STATS_BY_TAG      = 32,
 	RV_CMD_CLEAR_ALL         = 40,
 };
 
@@ -224,5 +236,27 @@ struct rv_se_avc_wire {
 } __attribute__((packed));
 
 RV_STATIC_ASSERT(sizeof(struct rv_se_avc_wire) == 136, "rv_se_avc_wire size mismatch");
+
+/* Reply entry for RV_CMD_LIST_POOLS */
+struct rv_pool_info_wire {
+	uint16_t pool_id;
+	uint16_t flags;
+	uint32_t rule_refs;
+	uint32_t is_loop;
+	uint32_t fs_magic;
+} __attribute__((packed));
+
+RV_STATIC_ASSERT(sizeof(struct rv_pool_info_wire) == 16, "rv_pool_info_wire size mismatch");
+
+/* Reply entry for RV_CMD_STATS_BY_TAG */
+struct rv_tag_stat_wire {
+	uint16_t mod_tag;
+	uint16_t reserved;
+	uint32_t rule_count;
+	uint64_t hits_lookup;
+	uint64_t hits_open;
+} __attribute__((packed));
+
+RV_STATIC_ASSERT(sizeof(struct rv_tag_stat_wire) == 24, "rv_tag_stat_wire size mismatch");
 
 #endif /* _REQUIEM_VFS_UAPI_H */

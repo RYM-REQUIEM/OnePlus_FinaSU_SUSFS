@@ -163,6 +163,48 @@ int rv_uid_del_locked(uid_t uid)
 	return 0;
 }
 
+int rv_uid_set_batch_locked(const u32 *uids, u32 count)
+{
+	struct rv_uid_array *old = rcu_dereference_protected(rv_uids, lockdep_is_held(&rv_mutex));
+	struct rv_uid_array *arr = NULL;
+	u32 i, j, uniq = 0;
+
+	if (count > 8192U)
+		return -E2BIG;
+
+	if (count > 0) {
+		arr = kzalloc(sizeof(*arr) + (size_t)count * sizeof(uid_t), GFP_KERNEL);
+		if (!arr)
+			return -ENOMEM;
+		for (i = 0; i < count; i++)
+			arr->uids[i] = (uid_t)uids[i];
+		/* insertion sort small/moderate array and deduplicate in place */
+		for (i = 1; i < count; i++) {
+			uid_t key = arr->uids[i];
+
+			j = i;
+			while (j > 0 && arr->uids[j - 1] > key) {
+				arr->uids[j] = arr->uids[j - 1];
+				j--;
+			}
+			arr->uids[j] = key;
+		}
+		for (i = 0; i < count; i++) {
+			if (uniq == 0 || arr->uids[i] != arr->uids[uniq - 1]) {
+				arr->uids[uniq++] = arr->uids[i];
+				rv_uid_bloom_set(arr, arr->uids[i]);
+			}
+		}
+		arr->count = uniq;
+	}
+
+	rcu_assign_pointer(rv_uids, arr);
+	rv_uid_key_sync(arr != NULL && arr->count > 0);
+	if (old)
+		kfree_rcu(old, rcu);
+	return 0;
+}
+
 void rv_uid_clear_locked(void)
 {
 	struct rv_uid_array *old = rcu_dereference_protected(rv_uids, lockdep_is_held(&rv_mutex));
