@@ -21,8 +21,3 @@ endif
 ifeq ($(shell grep -qE '\(\*[[:space:]]*__get\)' $(srctree)/include/linux/xattr.h 2>/dev/null && echo 1 || echo 0),1)
 ccflags-y += -DRV_HAS_XATTR__GET
 endif
-
-# Auto-detect getattr request_mask signature (Linux >= 4.11)
-ifeq ($(shell grep -q 'u32 request_mask' $(srctree)/include/linux/fs.h 2>/dev/null && echo 1 || echo 0),1)
-ccflags-y += -DRV_HAS_GETATTR_MASK
-endif

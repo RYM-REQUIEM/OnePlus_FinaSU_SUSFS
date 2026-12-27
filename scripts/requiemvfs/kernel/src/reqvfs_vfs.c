@@ -1102,16 +1102,10 @@ static ssize_t rv_listxattr(struct dentry *dentry, char *buffer, size_t size)
 	return r_inode->i_op->listxattr(info->r_path.dentry, buffer, size);
 }
 
-#ifdef RV_HAS_GETATTR_MASK
 static int rv_getattr(RV_IDMAP_ARG const struct path *path, struct kstat *stat,
 		      u32 request_mask, unsigned int query_flags)
-#else
-static int rv_getattr(struct vfsmount *mnt, struct dentry *dentry, struct kstat *stat)
-#endif
 {
-#ifdef RV_HAS_GETATTR_MASK
 	struct dentry *dentry = path->dentry;
-#endif
 	struct inode *v_inode = d_backing_inode(dentry);
 	struct rv_inode_info *info = READ_ONCE(v_inode->i_private);
 	struct inode *r_inode;
@@ -1127,12 +1121,8 @@ static int rv_getattr(struct vfsmount *mnt, struct dentry *dentry, struct kstat 
 		generic_fillattr(RV_IDMAP_CALL v_inode, stat);
 #endif
 	} else {
-#ifdef RV_HAS_GETATTR_MASK
 		res = r_inode->i_op->getattr(RV_IDMAP_PATH(info->r_path) &info->r_path,
 					     stat, request_mask, query_flags);
-#else
-		res = r_inode->i_op->getattr(info->r_path.mnt, info->r_path.dentry, stat);
-#endif
 		if (likely(res == 0)) {
 			stat->ino = v_inode->i_ino;
 			stat->dev = v_inode->i_sb->s_dev;
