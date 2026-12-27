@@ -1,0 +1,25 @@
+menu "RequiemVFS - Universal Zero-Mount VFS Engine"
+
+config REQUIEM_VFS
+	tristate "RequiemVFS kernel VFS redirection subsystem"
+	depends on KEYS
+	default y
+	help
+	  High-performance universal VFS path redirection subsystem supporting
+	  atomic RCU epoch transactions, multi-pool detached EROFS root_fd backing,
+	  live upperdir merging, opaque/whiteout directories, zero-cost static-key
+	  Bloom UID isolation, automatic SELinux context inheritance, lazy-armed
+	  stealth/AVC hooks, and pstore panic guard.
+
+	  Build as 'y' (Tier 0A) for zero-footprint built-in kernel integration,
+	  or 'm' (Tier 0B) for portable GKI loadable kernel modules.
+
+config REQUIEM_VFS_DEBUG
+	bool "RequiemVFS verbose debug logging"
+	depends on REQUIEM_VFS
+	default n
+	help
+	  Enable verbose pr_debug/pr_info tracing inside RequiemVFS. Leave disabled
+	  for production builds to guarantee zero logging overhead on hot paths.
+
+endmenu

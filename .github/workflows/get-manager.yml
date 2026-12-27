@@ -26,6 +26,11 @@ on:
         required: false
         type: boolean
         default: false
+      use_requiemvfs:
+        description: "Сводка сборки: RequiemVFS Tier 0A встроен в ядро"
+        required: false
+        type: boolean
+        default: false
       use_nomount:
         description: "Скачать метамодуль NoMount (в паре с CONFIG_NOMOUNT)"
         required: false
@@ -339,7 +344,7 @@ jobs:
 
       - name: 添加 NoMount 模块
         id: add_nomount
-        if: inputs.use_nomount
+        if: inputs.use_nomount && !inputs.use_requiemvfs
         continue-on-error: true
         run: |
           # NoMount 元模块通过 maxsteeel/nomount 的 GitHub Releases 发布，拉取最新 Release 资产
@@ -431,7 +436,8 @@ jobs:
             echo "| Baseband Guard (BBG) | $(flag "${{ inputs.enable_bbg }}") |"
             echo "| Сетевые улучшения (BBRv3+FQ) | $(flag "${{ inputs.enable_network_enhancement }}") |"
             echo "| Re-Kernel | $(flag "${{ inputs.use_rekernel }}") |"
-            echo "| NoMount | $(flag "${{ inputs.use_nomount }}") |"
+            echo "| RequiemVFS (Tier 0A) | $(flag "${{ inputs.use_requiemvfs }}") |"
+            echo "| NoMount | $(flag "${{ inputs.use_nomount && !inputs.use_requiemvfs }}") |"
             echo "| Оптимизация | \`${{ inputs.optimize_level }}\` |"
             echo "| Режим LTO | \`${{ inputs.lto_mode }}\` |"
             echo "| MLGO | $(flag "${{ inputs.mlgo }}") |"

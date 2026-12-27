@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-2.0
+# RequiemVFS unified Kbuild: builds cleanly both in-tree (CONFIG_REQUIEM_VFS=y)
+# and out-of-tree GKI LKM (CONFIG_REQUIEM_VFS=m / M=kernel/src).
+
+obj-$(CONFIG_REQUIEM_VFS) += reqvfs.o
+
+reqvfs-y := \
+	src/reqvfs_main.o \
+	src/reqvfs_vfs.o \
+	src/reqvfs_uid.o \
+	src/reqvfs_pool.o \
+	src/reqvfs_stealth.o
+
+ccflags-y += -I$(srctree)/$(src)/src -I$(src)/src -std=gnu11 -Wno-declaration-after-statement -O2
+
+ifeq ($(CONFIG_REQUIEM_VFS),m)
+ccflags-y += -fno-stack-protector
+endif
+
+# Auto-detect kernel xattr_handler.__get (GKI 6.1+ variants)
+ifeq ($(shell grep -qE '\(\*[[:space:]]*__get\)' $(srctree)/include/linux/xattr.h 2>/dev/null && echo 1 || echo 0),1)
+ccflags-y += -DRV_HAS_XATTR__GET
+endif
+
+# Auto-detect getattr request_mask signature (Linux >= 4.11)
+ifeq ($(shell grep -q 'u32 request_mask' $(srctree)/include/linux/fs.h 2>/dev/null && echo 1 || echo 0),1)
+ccflags-y += -DRV_HAS_GETATTR_MASK
+endif

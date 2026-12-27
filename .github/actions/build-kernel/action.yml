@@ -22,6 +22,11 @@ inputs:
     required: false
     type: boolean
     default: false
+  use_requiemvfs:
+    description: 'Integrate RequiemVFS Tier 0A built-in VFS engine in-tree (CONFIG_REQUIEM_VFS=y; replaces CONFIG_NOMOUNT)'
+    required: false
+    type: boolean
+    default: false
   enable_vpnhide:
     description: 'Integrate VPNHide in-tree driver (CONFIG_VPNHIDE=y + CONFIG_VPNHIDE_FS_HIDING=y)'
     required: false
@@ -2804,7 +2809,7 @@ runs:
         exit 1
 
     - name: Add NoMount
-      if: ${{ inputs.use_nomount == 'true' }}
+      if: ${{ (inputs.use_nomount == true || inputs.use_nomount == 'true') && inputs.use_requiemvfs != true && inputs.use_requiemvfs != 'true' }}
       shell: bash
       run: |
         set -euo pipefail
@@ -2845,6 +2850,36 @@ runs:
 
         echo "NoMount source commit: $(git -C NoMount rev-parse --short HEAD 2>/dev/null || echo unknown)"
         echo "✅ NoMount integrated (CONFIG_NOMOUNT=y)"
+        echo "::endgroup::"
+
+    - name: Add RequiemVFS (Tier 0A Built-in)
+      if: ${{ inputs.use_requiemvfs == true || inputs.use_requiemvfs == 'true' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Add RequiemVFS (Tier 0A)"
+        cd "$COMMON_KERNEL_FOLDER"
+        DEFCONFIG="$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+        RV_DIR="$GITHUB_WORKSPACE/scripts/requiemvfs"
+        [ -f "$RV_DIR/kernel/setup.sh" ] || { echo "::error::Vendored RequiemVFS setup.sh not found at $RV_DIR/kernel/setup.sh"; exit 1; }
+
+        bash "$RV_DIR/kernel/setup.sh" --dir "$RV_DIR"
+
+        [ -L "fs/requiemvfs" ] || { echo "::error::fs/requiemvfs symlink missing after setup.sh"; exit 1; }
+        grep -q 'source "fs/requiemvfs/Kconfig"' fs/Kconfig || { echo "::error::fs/Kconfig not registered for RequiemVFS"; exit 1; }
+        grep -q 'CONFIG_REQUIEM_VFS' fs/Makefile || { echo "::error::fs/Makefile not registered for RequiemVFS"; exit 1; }
+
+        "$COMMON_KERNEL_FOLDER/scripts/config" --file "$DEFCONFIG" \
+          -e REQUIEM_VFS \
+          -d NOMOUNT \
+          -e EROFS_FS \
+          -e EROFS_FS_XATTR \
+          -e EROFS_FS_SECURITY \
+          -e EROFS_FS_ZIP \
+          -e EROFS_FS_ZIP_LZMA \
+          -e TMPFS_XATTR \
+          -e OVERLAY_FS
+        echo "✅ RequiemVFS Tier 0A integrated (CONFIG_REQUIEM_VFS=y, EROFS+XATTR+SECURITY+LZMA, CONFIG_NOMOUNT=n)"
         echo "::endgroup::"
 
     - name: Add Build based configs
@@ -3257,11 +3292,21 @@ runs:
         if [ "${{ inputs.use_rekernel }}" != "true" ]; then
           scripts/config --file "$OUT/.config" -d REKERNEL -d REKERNEL_NETWORK
         fi
-        if [ "${{ inputs.use_nomount }}" != "true" ]; then
+        if [ "${{ inputs.use_nomount }}" != "true" ] || [ "${{ inputs.use_requiemvfs }}" = "true" ]; then
           scripts/config --file "$OUT/.config" -d NOMOUNT
+        fi
+        if [ "${{ inputs.use_requiemvfs }}" = "true" ]; then
+          scripts/config --file "$OUT/.config" -e REQUIEM_VFS
+        else
+          scripts/config --file "$OUT/.config" -d REQUIEM_VFS
         fi
 
         make LD="$COMMON_KERNEL_FOLDER/ld-wrapper" HOSTLD="$COMMON_KERNEL_FOLDER/ld-wrapper" O="$OUT" olddefconfig
+
+        if [ "${{ inputs.use_requiemvfs }}" = "true" ]; then
+          grep -qx "CONFIG_REQUIEM_VFS=y" "$OUT/.config" || { echo "::error::CONFIG_REQUIEM_VFS=y missing after olddefconfig"; exit 1; }
+          echo "✅ Verified CONFIG_REQUIEM_VFS=y in $OUT/.config"
+        fi
 
         # Kbuild decides whether to include preinit when parsing the driver.
         # Prepare its UAPI headers before Image even with a warm or disabled cache.
@@ -3927,6 +3972,7 @@ runs:
           echo "USB based ADB gating support: ${{ env.OP_USBADB_GATE }}"
           echo "Re-Kernel: ${{ inputs.use_rekernel }}"
           echo "NoMount: ${{ inputs.use_nomount }}"
+          echo "RequiemVFS (Tier 0A): ${{ inputs.use_requiemvfs }}"
           echo ""
           echo "Image SHA256: ${{ steps.collect_stats.outputs.image_sha256 }}"
           echo "AnyKernel3 ZIP SHA256: ${{ steps.create_zip.outputs.zip_sha256 }}"
