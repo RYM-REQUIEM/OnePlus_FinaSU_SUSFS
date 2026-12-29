@@ -192,6 +192,105 @@ def skip_mtk_mkp_module(root, soc):
     log("added clean skip for MTK mkp module in load_module()")
 
 
+def fix_scx_entity_leak(root):
+    """Free heap-allocated task_struct->scx on task exit / cancelled fork.
+
+    OnePlus 6.1.157+ SLIM_SCHED kernels store `struct sched_ext_entity *scx`
+    in a KABI pointer slot and kmalloc(256) it in scx_pre_fork(), but never
+    kfree(p->scx) in sched_ext_free() or scx_cancel_fork(), leaking ~256 bytes
+    into kmalloc-256 on every thread exit (~250-350 MB/day).
+    """
+    path = root / "kernel/sched/ext.c"
+    if not path.is_file():
+        return
+    text = path.read_text(encoding="utf-8", errors="surrogateescape")
+    if "p->scx = kmalloc(sizeof(struct sched_ext_entity)" not in text:
+        return
+    if "kfree(p->scx);" in text:
+        log("sched_ext_entity kfree leak fix already applied")
+        return
+
+    old_cancel = (
+        "void scx_cancel_fork(struct task_struct *p)\n"
+        "{\n"
+        "\tif (scx_enabled())\n"
+        "\t\tscx_ops_disable_task(p);\n"
+        "\tpercpu_up_read(&scx_fork_rwsem);\n"
+        "}\n"
+    )
+    new_cancel = (
+        "void scx_cancel_fork(struct task_struct *p)\n"
+        "{\n"
+        "\tif (p->scx && scx_enabled())\n"
+        "\t\tscx_ops_disable_task(p);\n"
+        "\tpercpu_up_read(&scx_fork_rwsem);\n"
+        "\tkfree(p->scx);\n"
+        "\tp->scx = NULL;\n"
+        "}\n"
+    )
+
+    old_free = (
+        "void sched_ext_free(struct task_struct *p)\n"
+        "{\n"
+        "\tunsigned long flags;\n"
+        "\n"
+        "\tspin_lock_irqsave(&scx_tasks_lock, flags);\n"
+        "\tlist_del_init(&p->scx->tasks_node);\n"
+        "\tspin_unlock_irqrestore(&scx_tasks_lock, flags);\n"
+        "\n"
+        "\t/*\n"
+        "\t * @p is off scx_tasks and wholly ours. scx_ops_enable()'s PREPPED ->\n"
+        "\t * ENABLED transitions can't race us. Disable ops for @p.\n"
+        "\t */\n"
+        "\tif (p->scx->flags & (SCX_TASK_OPS_PREPPED | SCX_TASK_OPS_ENABLED)) {\n"
+        "\t\tstruct rq_flags rf;\n"
+        "\t\tstruct rq *rq;\n"
+        "\n"
+        "\t\trq = task_rq_lock(p, &rf);\n"
+        "\t\tscx_ops_disable_task(p);\n"
+        "\t\ttask_rq_unlock(rq, p, &rf);\n"
+        "\t}\n"
+        "}\n"
+    )
+    new_free = (
+        "void sched_ext_free(struct task_struct *p)\n"
+        "{\n"
+        "\tunsigned long flags;\n"
+        "\n"
+        "\tif (!p->scx)\n"
+        "\t\treturn;\n"
+        "\n"
+        "\tspin_lock_irqsave(&scx_tasks_lock, flags);\n"
+        "\tlist_del_init(&p->scx->tasks_node);\n"
+        "\tspin_unlock_irqrestore(&scx_tasks_lock, flags);\n"
+        "\n"
+        "\t/*\n"
+        "\t * @p is off scx_tasks and wholly ours. scx_ops_enable()'s PREPPED ->\n"
+        "\t * ENABLED transitions can't race us. Disable ops for @p.\n"
+        "\t */\n"
+        "\tif (p->scx->flags & (SCX_TASK_OPS_PREPPED | SCX_TASK_OPS_ENABLED)) {\n"
+        "\t\tstruct rq_flags rf;\n"
+        "\t\tstruct rq *rq;\n"
+        "\n"
+        "\t\trq = task_rq_lock(p, &rf);\n"
+        "\t\tscx_ops_disable_task(p);\n"
+        "\t\ttask_rq_unlock(rq, p, &rf);\n"
+        "\t}\n"
+        "\n"
+        "\tkfree(p->scx);\n"
+        "\tp->scx = NULL;\n"
+        "}\n"
+    )
+
+    if old_cancel not in text or old_free not in text:
+        log("sched_ext_free / scx_cancel_fork layout not matched; skip")
+        return
+
+    text = text.replace(old_cancel, new_cancel, 1).replace(old_free, new_free, 1)
+    path.write_text(text, encoding="utf-8", errors="surrogateescape", newline="\n")
+    log("fixed sched_ext_entity kmalloc-256 leak in sched_ext_free()/scx_cancel_fork()")
+
+
 def main():
     if len(sys.argv) < 2:
         print("usage: apply_kernel_fixes.py <kernel-root> [soc]", file=sys.stderr)
@@ -209,6 +308,7 @@ def main():
     drop_test_task_ux_export(root, version)
     fix_mtk_firmware_dotdot(root, version, soc)
     skip_mtk_mkp_module(root, soc)
+    fix_scx_entity_leak(root)
     return 0
 
 
