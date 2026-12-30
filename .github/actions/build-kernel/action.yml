@@ -1121,6 +1121,14 @@ runs:
             exit 1
           fi
           echo "Using shared kernel_patches snapshot $patches_sha"
+        elif [ -d "$GITHUB_WORKSPACE/patches" ] \
+             && [ "${ANDROID_VER}-${KERNEL_VER}" = "android14-6.1" ] \
+             && [ "${OP_OPT:-false}" != "true" ] \
+             && [ "${OP_HMBIRD:-false}" != "true" ] \
+             && [ "${{ inputs.ksu_type }}" != "KernelSU-Next" ]; then
+          rm -rf "$KERNEL_PATCHES_FOLDER"
+          cp -a "$GITHUB_WORKSPACE/patches" "$KERNEL_PATCHES_FOLDER"
+          echo "✅ Using local vendored patches/ for ${ANDROID_VER}-${KERNEL_VER} (WildKernels/kernel_patches skipped)"
         else
           retry_clone "https://github.com/WildKernels/kernel_patches.git" "main" "1"
         fi
@@ -2317,6 +2325,7 @@ runs:
           "_${KERNEL_FULL_VER}.ko"
         )
 
+        if [ -d "$KERNEL_PATCHES_FOLDER/oneplus/module_overlay/modules" ]; then
         while IFS= read -r -d '' file; do
           filename="${file##*/}"
           module_name=""
@@ -2354,6 +2363,7 @@ runs:
             selected_priority["$module_name"]="$priority"
           fi
         done < <(find "$KERNEL_PATCHES_FOLDER/oneplus/module_overlay/modules/" -type f -name '*.ko' -print0)
+        fi
 
         if (( selected_count == 0 )); then
           echo "No matching kernel modules found."
@@ -2874,12 +2884,13 @@ runs:
           -d NOMOUNT \
           -e EROFS_FS \
           -e EROFS_FS_XATTR \
+          -e EROFS_FS_POSIX_ACL \
           -e EROFS_FS_SECURITY \
           -e EROFS_FS_ZIP \
           -e EROFS_FS_ZIP_LZMA \
           -e TMPFS_XATTR \
           -e OVERLAY_FS
-        echo "✅ RequiemVFS Tier 0A integrated (CONFIG_REQUIEM_VFS=y, EROFS+XATTR+SECURITY+LZMA, CONFIG_NOMOUNT=n)"
+        echo "✅ RequiemVFS Tier 0A integrated (CONFIG_REQUIEM_VFS=y, EROFS+XATTR+POSIX_ACL+SECURITY+LZMA, CONFIG_NOMOUNT=n)"
         echo "::endgroup::"
 
     - name: Add Build based configs
@@ -3234,6 +3245,16 @@ runs:
         case "$OP_BRANCH" in
           wild/sm8750|wild/sm8850|wild/sm8845)
             KCFLAGS_EXTRA="-mcpu=oryon-1 ${KCFLAGS_EXTRA}"
+            ;;
+          wild/sm8650)
+            for tune in cortex-a720 cortex-x4 cortex-x3 cortex-a715 cortex-a710; do
+              if printf 'int g(int a){return a+1;} int f(int a){return g(a)*2;}\n' \
+                | clang --target=aarch64-linux-gnu -O2 -mtune="$tune" -x c - -c -o /dev/null 2>/dev/null; then
+                KCFLAGS_EXTRA="-mtune=${tune} ${KCFLAGS_EXTRA}"
+                echo "✅ SM8650 CPU tuning enabled: -mtune=${tune}"
+                break
+              fi
+            done
             ;;
         esac
         
